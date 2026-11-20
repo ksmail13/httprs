@@ -32,7 +32,7 @@ fn register_signal() -> SigSet {
 }
 
 pub struct TcpWorker<'a> {
-    timeout_ms: u64,
+    timeout: Duration,
     tcp_process: &'a (dyn Process + 'a),
     host: String,
     keep_alive: KeepAlive,
@@ -60,12 +60,12 @@ impl Worker for TcpWorker<'_> {
                     for event in accepted {
                         match event {
                             Accepted::Ready((stream, addr)) => {
-                                let timeout = Some(Duration::from_millis(self.timeout_ms));
+                                let timeout = Some(self.timeout);
                                 let _ = stream.set_write_timeout(timeout);
                                 stream
                                     .set_nonblocking(false)
                                     .expect("accepted stream must blocking");
-                                let process_result: Result<ProcessResult, crate::server::Error> =
+                                let process_result: crate::server::Result<ProcessResult> =
                                     self.tcp_process.process(&stream, &addr);
                                 let keep_alive = match process_result {
                                     Ok(res) => {
@@ -142,9 +142,9 @@ impl Worker for TcpWorker<'_> {
 }
 
 impl<'a> TcpWorker<'a> {
-    pub fn new(timeout_ms: u64, host: String, tcp_process: &'a (dyn Process + 'a)) -> Self {
+    pub fn new(timeout: Duration, host: String, tcp_process: &'a (dyn Process + 'a)) -> Self {
         return Self {
-            timeout_ms,
+            timeout,
             tcp_process,
             host,
             keep_alive: KeepAlive::Close,

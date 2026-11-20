@@ -1,20 +1,19 @@
 use args::Args;
 use clap::Parser;
-use httprs::server::tcp::TcpWorker;
 use nix::unistd::getpid;
 use std::cmp::min;
 use std::io::{Read, Write};
+use std::time::Duration;
 
 use httprs::{
+    Httprs,
     http::{
-        Http1,
         handler::Handler,
         header::{HttpHeaderValue, content_type},
         request::HttpRequest,
         response::{HeaderSetter, HttpResponse},
         value::HttpResponseCode,
     },
-    server::{Server, ServerArgs, ServerWorkerInfo},
     util::date::Date,
 };
 
@@ -100,20 +99,19 @@ fn main() {
     let arg = Args::parse();
     log::info!("httprs: {:?}", arg);
 
-    let processor = Http1::new(arg.max_header_size, SimpleHandler);
-    let worker = TcpWorker::new(
-        arg.timeout_ms,
-        format!("{}:{}", arg.host, arg.port),
-        &processor,
-    );
-    let worker_infos = vec![ServerWorkerInfo {
-        worker_count: arg.worker,
-        worker: &worker,
-    }];
+    let timeout = Duration::from_millis(arg.timeout_ms);
+    let server = Httprs {
+        process_cnt: arg.worker,
+        thread_cnt: 1,
+        host: arg.host,
+        port: arg.port,
+        max_header_size: arg.max_header_size,
+        read_timeout: timeout,
+        write_timeout: timeout,
+        handler: SimpleHandler,
+    };
 
-    let mut server = Server::new(ServerArgs {
-        worker_infos: worker_infos,
-        timeout_ms: arg.timeout_ms,
-    });
-    server.open_server();
+    if let Err(err) = server.run() {
+        log::error!("server error: {}", err);
+    }
 }
