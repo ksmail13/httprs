@@ -7,12 +7,10 @@ use std::io::{Read, Write};
 
 use httprs::{
     http::{
-        Http1,
+        HeaderValue, Http1, Request, Response, StatusCode,
         handler::Handler,
-        header::{HttpHeaderValue, content_type},
-        request::HttpRequest,
-        response::{HeaderSetter, HttpResponse},
-        value::HttpResponseCode,
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        parse_query,
     },
     server::{Server, ServerArgs, ServerWorkerInfo},
     util::date::Date,
@@ -25,56 +23,66 @@ struct SimpleHandler;
 const BUF_SIZE: usize = 1024;
 
 impl Handler for SimpleHandler {
-    fn handle(&self, req: &mut HttpRequest, res: &mut HttpResponse) {
-        res.set_response_code(HttpResponseCode::Ok);
-        res.set_header(content_type(HttpHeaderValue::Str("text/plain")));
+    fn handle(&self, mut req: Request<Box<dyn Read + '_>>) -> Response<Vec<u8>> {
+        let mut status = StatusCode::OK;
+        let mut body = Vec::new();
 
-        if let Err(e) = writeln!(res, "Echo response") {
+        if let Err(e) = writeln!(body, "Echo response") {
             log::error!("error {}", e);
         }
 
-        if let Err(e) = writeln!(res, "{} {} {:?}", req.method(), req.path(), req.param()) {
+        if let Err(e) = writeln!(
+            body,
+            "{} {} {:?}",
+            req.method(),
+            req.uri().path(),
+            parse_query(req.uri().query())
+        ) {
             log::error!("error {}", e);
         }
 
-        for (k, v) in req.header().iter() {
-            if let Err(e) = writeln!(res, "{}: {}", k, v.join(";")) {
+        for (k, v) in req.headers().iter() {
+            if let Err(e) = writeln!(body, "{}: {}", k.as_str(), v.to_str().unwrap_or("")) {
                 log::error!("error {}", e);
             }
         }
 
         let mut req_body_len = req
-            .header()
-            .get("Content-Length")
-            .unwrap_or(&vec!["0"])
-            .first()
-            .unwrap()
-            .parse::<usize>()
-            .unwrap();
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
 
         let mut body_buf = [0; BUF_SIZE];
         while req_body_len > 0 {
-            match &req.read(&mut body_buf[0..min(req_body_len, BUF_SIZE)]) {
+            match req
+                .body_mut()
+                .read(&mut body_buf[0..min(req_body_len, BUF_SIZE)])
+            {
+                Ok(0) => break,
                 Ok(readed) => {
-                    let _ = res.write_all(&body_buf[0..*readed]);
-                    req_body_len -= *readed;
+                    let _ = body.write_all(&body_buf[0..readed]);
+                    req_body_len -= readed;
                 }
                 Err(err) => {
-                    res.set_response_code(HttpResponseCode::InternalServerError);
+                    status = StatusCode::INTERNAL_SERVER_ERROR;
                     log::error!("read body error / {}", err);
                     log::error!(
                         "readed {:?}, {:?}",
-                        req.header()
-                            .get("Content-Length")
-                            .unwrap_or(&vec!["0"])
-                            .first()
-                            .unwrap(),
+                        req.headers().get(CONTENT_LENGTH),
                         String::from_utf8_lossy(&body_buf)
                     );
-                    return;
+                    break;
                 }
             }
         }
+
+        Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+            .body(body)
+            .expect("valid response")
     }
 }
 
