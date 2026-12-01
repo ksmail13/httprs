@@ -5,13 +5,12 @@ use nix::unistd::getpid;
 use std::cmp::min;
 use std::io::{Read, Write};
 
+use ::http::{
+    HeaderValue, Request, Response, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_TYPE},
+};
 use httprs::{
-    http::{
-        HeaderValue, Http1, Request, Response, StatusCode,
-        handler::Handler,
-        header::{CONTENT_LENGTH, CONTENT_TYPE},
-        parse_query,
-    },
+    http::{handler::Handler, http1::Http1, parse_query},
     server::{Server, ServerArgs, ServerWorkerInfo},
     util::date::Date,
 };

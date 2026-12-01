@@ -412,7 +412,7 @@ mod tests {
 
         let _ = acceptor.accept(500).unwrap();
         let mut accepted_addrs = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let events = acceptor.accept(500).unwrap();
             for event in events {
                 if let Accepted::Ready((_, peer_addr)) = event {

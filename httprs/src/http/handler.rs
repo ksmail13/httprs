@@ -1,6 +1,6 @@
 use std::io::Read;
 
-use crate::http::{Request, Response};
+use ::http::{Request, Response};
 
 pub trait Handler {
     fn handle(&self, req: Request<Box<dyn Read + '_>>) -> Response<Vec<u8>>;
