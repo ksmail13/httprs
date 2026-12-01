@@ -4,15 +4,10 @@ use std::{
     net::SocketAddr,
 };
 
-pub use ::http::{
-    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
-    header,
-};
+pub use ::http::{Uri, Version};
 
 pub mod handler;
 pub mod http1;
-
-pub use http1::Http1;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -53,6 +48,27 @@ pub fn parse_query(query: Option<&str>) -> HashMap<&str, Vec<&str>> {
     }
 
     map
+}
+
+fn version_str(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_09 => "HTTP/0.9",
+        Version::HTTP_10 => "HTTP/1.0",
+        Version::HTTP_11 => "HTTP/1.1",
+        Version::HTTP_2 => "HTTP/2.0",
+        Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+fn parse_version(s: &str) -> Option<Version> {
+    if s.eq_ignore_ascii_case("http/1.0") {
+        Some(Version::HTTP_10)
+    } else if s.eq_ignore_ascii_case("http/1.1") {
+        Some(Version::HTTP_11)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
