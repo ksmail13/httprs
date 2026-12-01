@@ -1,11 +1,13 @@
-use crate::http::{request::HttpRequest, response::HttpResponse};
+use std::io::Read;
+
+use ::http::{Request, Response};
 
 pub trait Handler {
-    fn handle(&self, req: &mut HttpRequest, res: &mut HttpResponse);
+    fn handle(&self, req: Request<Box<dyn Read + '_>>) -> Response<Vec<u8>>;
 }
 
 impl<T: Handler> Handler for &T {
-    fn handle(&self, req: &mut HttpRequest, res: &mut HttpResponse) {
-        (**self).handle(req, res);
+    fn handle(&self, req: Request<Box<dyn Read + '_>>) -> Response<Vec<u8>> {
+        (**self).handle(req)
     }
 }

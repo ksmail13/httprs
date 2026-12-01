@@ -6,7 +6,7 @@ pub mod util;
 pub mod worker;
 
 use crate::{
-    http::{Http1, handler::Handler},
+    http::{handler::Handler, http1::Http1},
     server::{Server, ServerArgs, ServerWorkerInfo, tcp::TcpWorker},
 };
 
