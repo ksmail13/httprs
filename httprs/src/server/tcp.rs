@@ -2,6 +2,7 @@ use std::{
     fmt::Display,
     io::ErrorKind,
     net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
     time::Duration,
 };
 
@@ -20,6 +21,7 @@ use crate::server::{
         Accepted::{self},
         Acceptor,
     },
+    manager::ConnectionManager,
 };
 use crate::worker::Worker;
 
@@ -35,7 +37,7 @@ pub struct TcpWorker<'a> {
     timeout: Duration,
     tcp_process: &'a (dyn Process + 'a),
     host: String,
-    keep_alive: KeepAlive,
+    default_lifetime: ConnectionLifetime,
 }
 
 pub struct TcpWorkerContext {
@@ -53,51 +55,72 @@ impl Worker for TcpWorker<'_> {
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let mut acceptor = KqueueAcceptor::new(&context.listener, &context.sigset).unwrap();
 
+        let mut cm = match self.default_lifetime {
+            ConnectionLifetime::Time(d) => ConnectionManager::new(d),
+            ConnectionLifetime::Onetime => ConnectionManager::new(Duration::from_secs(1)),
+        };
+
         loop {
             match acceptor.accept(1000 as u16) {
                 Ok(accepted) => {
                     log::trace!(target: "TcpWorker::run", "Accepted event: {}", &accepted.len());
                     for event in accepted {
                         match event {
-                            Accepted::Ready((stream, addr)) => {
-                                let timeout = Some(self.timeout);
-                                let _ = stream.set_write_timeout(timeout);
-                                stream
-                                    .set_nonblocking(false)
-                                    .expect("accepted stream must blocking");
-                                let process_result: crate::server::Result<ProcessResult> =
-                                    self.tcp_process.process(&stream, &addr);
-                                let keep_alive = match process_result {
+                            Accepted::Ready(stream, addr) => {
+                                cm.remove(&stream);
+                                let lifetime = match self.tcp_process.process(&stream, &addr) {
                                     Ok(res) => {
                                         log::info!("{} r:{} o:{}", addr, res.readed, res.written);
-                                        res.keep_alive
+                                        res.lifetime
                                     }
                                     Err(err) => {
-                                        log::warn!("process failed {:?}", err);
+                                        if err != Error::EOF {
+                                            log::warn!("process failed {:?}", err);
+                                        }
                                         err.into()
                                     }
                                 };
-                                match keep_alive {
-                                    KeepAlive::Close => {
+                                match lifetime {
+                                    ConnectionLifetime::Onetime => {
                                         log::trace!("{} closing", addr);
-                                        drop(stream)
+                                        cm.remove(&stream);
+                                        drop(stream);
                                     }
-                                    KeepAlive::KeepAlive(_, _) => {
-                                        if let Err(e) = acceptor.register(stream) {
+                                    ConnectionLifetime::Time(d) => {
+                                        cm.update_with_time(&stream, d);
+                                        if let Err((stream, e)) = acceptor.register(stream) {
                                             log::warn!("reregister failed {:?}", e);
+                                            cm.remove(&stream);
                                         }
                                     }
                                 };
                             }
-                            Accepted::Signal(signal_info) => {
-                                log::trace!(target: "TcpWorker::run", "Signal received {:?}", signal_info);
+                            Accepted::Signal(signal) => {
+                                log::trace!(target: "TcpWorker::run", "Signal received {:?}", signal);
                                 return;
                             }
-                            Accepted::Connected(addr) => {
+                            Accepted::Connected(stream, addr) => {
+                                let _ = stream.set_write_timeout(Some(self.timeout));
+                                if let Err(e) = stream.set_nonblocking(false) {
+                                    log::warn!("accepted stream fail to set blocking {}", e);
+                                }
                                 log::trace!(target: "TcpWorker::run", "Connected: {}", addr);
+                                cm.update(&stream);
+                                if let Err((stream, e)) = acceptor.register(stream) {
+                                    log::warn!("register failed {:?}", e);
+                                    cm.remove(&stream);
+                                }
                             }
                             Accepted::Timeout => (),
                         }
+                    }
+                    for expired in cm.get_expired() {
+                        log::trace!(
+                            target: "TcpWorker::run",
+                            "Closing expired connection fd: {}",
+                            expired.as_raw_fd()
+                        );
+                        drop(expired);
                     }
                 }
                 Err(err) => {
@@ -142,27 +165,32 @@ impl Worker for TcpWorker<'_> {
 }
 
 impl<'a> TcpWorker<'a> {
-    pub fn new(timeout: Duration, host: String, tcp_process: &'a (dyn Process + 'a)) -> Self {
+    pub fn new(
+        timeout: Duration,
+        host: String,
+        tcp_process: &'a (dyn Process + 'a),
+        keep_alive: ConnectionLifetime,
+    ) -> Self {
         return Self {
             timeout,
             tcp_process,
             host,
-            keep_alive: KeepAlive::Close,
+            default_lifetime: keep_alive,
         };
     }
 }
 
-#[derive(Debug)]
-pub enum KeepAlive {
-    Close,
-    KeepAlive(u32, Duration),
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConnectionLifetime {
+    Onetime,
+    Time(Duration),
 }
 
 #[derive(Debug)]
 pub struct ProcessResult {
     pub readed: usize,
     pub written: usize,
-    pub keep_alive: KeepAlive,
+    pub lifetime: ConnectionLifetime,
 }
 
 #[allow(dead_code)]
@@ -181,15 +209,24 @@ impl Display for dyn Process {
     }
 }
 
+#[cfg(test)]
 mod test {
     use std::{
-        io::{ErrorKind, Read, Write},
-        net::SocketAddr,
+        io::{self, ErrorKind, Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        sync::{Mutex, mpsc},
+        thread,
+        time::{Duration, Instant},
     };
 
-    use crate::server::{
-        Error,
-        tcp::{KeepAlive, Process, ProcessResult},
+    use nix::sys::signal::{SigSet, Signal};
+
+    use crate::{
+        server::{
+            Error,
+            tcp::{ConnectionLifetime, Process, ProcessResult, TcpWorker, TcpWorkerContext},
+        },
+        worker::Worker,
     };
 
     #[test]
@@ -291,12 +328,297 @@ mod test {
             return Ok(ProcessResult {
                 readed: all_readed,
                 written: all_writed,
-                keep_alive: KeepAlive::Close,
+                lifetime: ConnectionLifetime::Onetime,
             });
         }
 
         fn name(&self) -> String {
             return "EchoProcess".to_string();
         }
+    }
+
+    fn read_line_raw<R: Read>(stream: &mut R) -> io::Result<String> {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => {
+                    return String::from_utf8(buf)
+                        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e));
+                }
+                Ok(_) => {
+                    buf.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        return String::from_utf8(buf)
+                            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    struct LineProcess {
+        response_lifetime: ConnectionLifetime,
+        handled: Mutex<Vec<(SocketAddr, String)>>,
+    }
+
+    impl LineProcess {
+        fn new(response_lifetime: ConnectionLifetime) -> Self {
+            Self {
+                response_lifetime,
+                handled: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Process for LineProcess {
+        fn process(
+            &self,
+            stream: &TcpStream,
+            client_addr: &SocketAddr,
+        ) -> Result<ProcessResult, Error> {
+            let mut stream_ref = stream;
+            let line = read_line_raw(&mut stream_ref)
+                .map_err(|e| Error::IoFail(ConnectionLifetime::Onetime, e.to_string()))?;
+
+            if line.is_empty() {
+                return Err(Error::IoFail(
+                    ConnectionLifetime::Onetime,
+                    "eof".to_string(),
+                ));
+            }
+
+            self.handled
+                .lock()
+                .unwrap()
+                .push((*client_addr, line.clone()));
+
+            if line == "CLOSE\n" {
+                stream_ref
+                    .write_all(b"BYE\n")
+                    .and_then(|_| stream_ref.flush())
+                    .map_err(|e| Error::IoFail(ConnectionLifetime::Onetime, e.to_string()))?;
+                return Ok(ProcessResult {
+                    readed: line.len(),
+                    written: 4,
+                    lifetime: ConnectionLifetime::Onetime,
+                });
+            }
+
+            if line == "ERROR_CLOSE\n" {
+                return Err(Error::ParseFail(
+                    ConnectionLifetime::Onetime,
+                    "bad request".to_string(),
+                ));
+            }
+
+            let resp = format!("ACK:{}", line);
+            stream_ref
+                .write_all(resp.as_bytes())
+                .and_then(|_| stream_ref.flush())
+                .map_err(|e| Error::IoFail(ConnectionLifetime::Onetime, e.to_string()))?;
+
+            Ok(ProcessResult {
+                readed: line.len(),
+                written: resp.len(),
+                lifetime: self.response_lifetime,
+            })
+        }
+
+        fn name(&self) -> String {
+            "LineProcess".to_string()
+        }
+    }
+
+    fn run_with_worker<F>(
+        process: &LineProcess,
+        timeout: Duration,
+        default_lifetime: ConnectionLifetime,
+        client_fn: F,
+    ) where
+        F: FnOnce(SocketAddr),
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+
+        thread::scope(|s| {
+            let handle = s.spawn(move || {
+                let mut sigset = SigSet::empty();
+                sigset.add(Signal::SIGURG);
+                sigset.thread_block().unwrap();
+
+                let tid = unsafe { nix::libc::pthread_self() };
+                tx.send(tid).unwrap();
+
+                let worker = TcpWorker::new(timeout, addr.to_string(), process, default_lifetime);
+                let mut context = TcpWorkerContext { listener, sigset };
+                worker.run(&mut context);
+                worker.cleanup(&mut context);
+            });
+
+            let worker_tid = rx.recv().unwrap();
+            client_fn(addr);
+
+            #[cfg(any(target_os = "linux"))]
+            unsafe {
+                nix::libc::pthread_kill(worker_tid, nix::libc::SIGURG);
+            }
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+            {
+                let _ = worker_tid;
+                nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGURG).unwrap();
+            }
+
+            handle.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn test_worker_onetime_closes_after_single_request() {
+        let process = LineProcess::new(ConnectionLifetime::Onetime);
+
+        run_with_worker(
+            &process,
+            Duration::from_secs(2),
+            ConnectionLifetime::Onetime,
+            |addr| {
+                let mut client1 = TcpStream::connect(addr).unwrap();
+                client1
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                client1.write_all(b"hello\n").unwrap();
+                assert_eq!(read_line_raw(&mut client1).unwrap(), "ACK:hello\n");
+
+                let start = Instant::now();
+                let mut eof_buf = [0u8; 1];
+                let n = client1.read(&mut eof_buf).unwrap();
+                assert_eq!(n, 0, "expected EOF after onetime request");
+                assert!(
+                    start.elapsed() < Duration::from_millis(500),
+                    "connection should close immediately without waiting for timeout"
+                );
+
+                let mut client2 = TcpStream::connect(addr).unwrap();
+                client2
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                client2.write_all(b"world\n").unwrap();
+                assert_eq!(read_line_raw(&mut client2).unwrap(), "ACK:world\n");
+                assert_eq!(client2.read(&mut eof_buf).unwrap(), 0);
+            },
+        );
+
+        let handled = process.handled.lock().unwrap();
+        assert_eq!(handled.len(), 2);
+        assert_ne!(handled[0].0, handled[1].0);
+    }
+
+    #[test]
+    fn test_worker_reuses_connection_until_onetime_close() {
+        let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5)));
+        let mut expected_client_addr = None;
+
+        run_with_worker(
+            &process,
+            Duration::from_secs(2),
+            ConnectionLifetime::Time(Duration::from_secs(5)),
+            |addr| {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                expected_client_addr = Some(client.local_addr().unwrap());
+
+                client.write_all(b"req1\n").unwrap();
+                assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:req1\n");
+
+                client.write_all(b"req2\n").unwrap();
+                assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:req2\n");
+
+                client.write_all(b"req3\n").unwrap();
+                assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:req3\n");
+
+                client.write_all(b"CLOSE\n").unwrap();
+                assert_eq!(read_line_raw(&mut client).unwrap(), "BYE\n");
+
+                let mut eof_buf = [0u8; 1];
+                assert_eq!(client.read(&mut eof_buf).unwrap(), 0);
+            },
+        );
+
+        let client_addr = expected_client_addr.unwrap();
+        let handled = process.handled.lock().unwrap();
+        assert_eq!(handled.len(), 4);
+        assert!(handled.iter().all(|(addr, _)| *addr == client_addr));
+    }
+
+    #[test]
+    fn test_worker_expires_idle_reused_connection() {
+        let lifetime = Duration::from_millis(100);
+        let process = LineProcess::new(ConnectionLifetime::Time(lifetime));
+        let mut expected_client_addr = None;
+
+        run_with_worker(
+            &process,
+            Duration::from_secs(2),
+            ConnectionLifetime::Time(lifetime),
+            |addr| {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                expected_client_addr = Some(client.local_addr().unwrap());
+
+                client.write_all(b"ping1\n").unwrap();
+                assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:ping1\n");
+
+                client.write_all(b"ping2\n").unwrap();
+                assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:ping2\n");
+
+                let mut eof_buf = [0u8; 1];
+                assert_eq!(
+                    client.read(&mut eof_buf).unwrap(),
+                    0,
+                    "idle reused connection should be closed after expiration"
+                );
+            },
+        );
+
+        let client_addr = expected_client_addr.unwrap();
+        let handled = process.handled.lock().unwrap();
+        assert_eq!(handled.len(), 2);
+        assert!(handled.iter().all(|(addr, _)| *addr == client_addr));
+    }
+
+    #[test]
+    fn test_worker_closes_reused_connection_on_process_error() {
+        let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5)));
+
+        run_with_worker(
+            &process,
+            Duration::from_secs(2),
+            ConnectionLifetime::Time(Duration::from_secs(5)),
+            |addr| {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+
+                client.write_all(b"ok\n").unwrap();
+                assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:ok\n");
+
+                client.write_all(b"ERROR_CLOSE\n").unwrap();
+                let mut eof_buf = [0u8; 1];
+                assert_eq!(
+                    client.read(&mut eof_buf).unwrap(),
+                    0,
+                    "connection should close on process error"
+                );
+            },
+        );
     }
 }

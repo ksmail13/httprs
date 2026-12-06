@@ -6,8 +6,11 @@ pub mod util;
 pub mod worker;
 
 use crate::{
-    http::{Http1, handler::Handler},
-    server::{Server, ServerArgs, ServerWorkerInfo, tcp::TcpWorker},
+    http::{Connection, Http1, handler::Handler},
+    server::{
+        Server, ServerArgs, ServerWorkerInfo,
+        tcp::{ConnectionLifetime, TcpWorker},
+    },
 };
 
 pub struct Httprs<T: Handler> {
@@ -22,6 +25,8 @@ pub struct Httprs<T: Handler> {
     pub read_timeout: Duration,
     pub write_timeout: Duration,
 
+    pub keepalive_sec: u64,
+
     pub handler: T,
 }
 
@@ -30,11 +35,18 @@ where
     T: Handler,
 {
     pub fn run<'a>(&'a self) -> Result<(), String> {
-        let processor = Http1::new(self.max_header_size, &self.handler);
+        let (lifetime, connection) = if self.keepalive_sec > 0 {
+            let d = Duration::from_secs(self.keepalive_sec);
+            (ConnectionLifetime::Time(d), Connection::KeepAlive(None, d))
+        } else {
+            (ConnectionLifetime::Onetime, Connection::Close)
+        };
+        let processor = Http1::new(self.max_header_size, connection, &self.handler);
         let worker = TcpWorker::new(
             self.read_timeout,
             format!("{}:{}", self.host, self.port),
             &processor,
+            lifetime,
         );
         let worker_infos = vec![ServerWorkerInfo {
             worker_count: self.process_cnt,

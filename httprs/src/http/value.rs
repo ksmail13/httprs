@@ -139,12 +139,13 @@ define_http_response_code! {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     ParseFail(String),
     ReadFail(String),
     WriteFail(String),
     BadRequest(SocketAddr, &'static str),
+    EOF,
 }
 
 impl Display for Error {
@@ -154,6 +155,7 @@ impl Display for Error {
             Error::ReadFail(m) => ("read fail", m),
             Error::WriteFail(m) => ("write fail", m),
             Error::BadRequest(remote, msg) => ("bad request", &format!("{} {}", remote, msg)),
+            Error::EOF => ("eof", &"".to_owned()),
         };
 
         return f.write_fmt(format_args!("HttpError: [{}] {}", name.0, name.1));

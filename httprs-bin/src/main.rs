@@ -109,6 +109,7 @@ fn main() {
         read_timeout: timeout,
         write_timeout: timeout,
         handler: SimpleHandler,
+        keepalive_sec: arg.keepalive_sec,
     };
 
     if let Err(err) = server.run() {
