@@ -51,6 +51,10 @@ where
         stream: &TcpStream,
         client_addr: &std::net::SocketAddr,
     ) -> Result<ProcessResult, server::Error> {
+        if let Err(e) = stream.set_nonblocking(false) {
+            log::warn!("accepted stream fail to set blocking {}", e);
+        }
+
         let mut reader: Box<dyn Read> = Box::new(stream);
         let writer: Box<dyn Write> = Box::new(stream);
 
@@ -596,7 +600,10 @@ mod test {
 
         let resp = read_http_response(&mut client);
         assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
-        assert_eq!(resp.headers.get("connection").map(String::as_str), Some("close"));
+        assert_eq!(
+            resp.headers.get("connection").map(String::as_str),
+            Some("close")
+        );
         assert!(!resp.headers.contains_key("keep-alive"));
         assert_eq!(resp.body, "closed");
     }
@@ -754,7 +761,10 @@ mod test {
         assert_eq!(result.lifetime, ConnectionLifetime::Onetime);
 
         let resp = read_http_response(&mut client);
-        assert_eq!(resp.headers.get("connection").map(String::as_str), Some("close"));
+        assert_eq!(
+            resp.headers.get("connection").map(String::as_str),
+            Some("close")
+        );
         assert!(!resp.headers.contains_key("keep-alive"));
         assert_eq!(resp.body, "closing");
     }
@@ -772,12 +782,7 @@ mod test {
             if len > 0 {
                 req.read_exact(&mut body_buf).unwrap();
             }
-            let _ = write!(
-                res,
-                "{}:{}",
-                req.path(),
-                String::from_utf8_lossy(&body_buf)
-            );
+            let _ = write!(res, "{}:{}", req.path(), String::from_utf8_lossy(&body_buf));
         });
 
         let http1 = Http1::new(
@@ -792,7 +797,10 @@ mod test {
             .write_all(b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         let res1 = http1.process(&server, &client_addr).unwrap();
-        assert_eq!(res1.lifetime, ConnectionLifetime::Time(Duration::from_secs(10)));
+        assert_eq!(
+            res1.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10))
+        );
         let resp1 = read_http_response(&mut client);
         assert_eq!(resp1.body, "/first:");
         assert_eq!(
@@ -805,7 +813,10 @@ mod test {
             .write_all(b"POST /second HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody")
             .unwrap();
         let res2 = http1.process(&server, &client_addr).unwrap();
-        assert_eq!(res2.lifetime, ConnectionLifetime::Time(Duration::from_secs(10)));
+        assert_eq!(
+            res2.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10))
+        );
         let resp2 = read_http_response(&mut client);
         assert_eq!(resp2.body, "/second:body");
         assert_eq!(

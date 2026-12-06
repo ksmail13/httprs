@@ -101,9 +101,7 @@ impl Worker for TcpWorker<'_> {
                             }
                             Accepted::Connected(stream, addr) => {
                                 let _ = stream.set_write_timeout(Some(self.timeout));
-                                if let Err(e) = stream.set_nonblocking(false) {
-                                    log::warn!("accepted stream fail to set blocking {}", e);
-                                }
+                                let _ = stream.set_read_timeout(Some(self.timeout));
                                 log::trace!(target: "TcpWorker::run", "Connected: {}", addr);
                                 cm.update(&stream);
                                 if let Err((stream, e)) = acceptor.register(stream) {
