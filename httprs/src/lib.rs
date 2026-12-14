@@ -37,7 +37,10 @@ where
     pub fn run<'a>(&'a self) -> Result<(), String> {
         let (lifetime, connection) = if self.keepalive_sec > 0 {
             let d = Duration::from_secs(self.keepalive_sec);
-            (ConnectionLifetime::Time(d), Connection::KeepAlive(None, d))
+            (
+                ConnectionLifetime::Time(d, None),
+                Connection::KeepAlive(None, d),
+            )
         } else {
             (ConnectionLifetime::Onetime, Connection::Close)
         };

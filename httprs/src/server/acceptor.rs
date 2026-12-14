@@ -1,12 +1,16 @@
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::ffi::c_long;
 use std::io::ErrorKind::WouldBlock;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::{
     fmt::Display,
     net::{SocketAddr, TcpListener, TcpStream},
 };
 
+#[cfg(target_os = "macos")]
+use nix::libc::intptr_t;
 #[cfg(any(target_os = "linux"))]
 use nix::sys::{
     epoll::*,
@@ -41,14 +45,24 @@ impl Display for AcceptError {
 
 pub enum Accepted {
     Connected(TcpStream, SocketAddr),
-    Ready(TcpStream, SocketAddr),
+    Ready(TcpStream, SocketAddr, AcceptorData),
     Signal(Signal),
     Timeout,
 }
 
+#[cfg(target_os = "macos")]
+pub type AcceptorData = intptr_t;
+
+#[cfg(target_os = "linux")]
+pub type AcceptorData = u64;
+
 pub trait Acceptor {
     fn accept(&mut self, timeout_ms: u16) -> Result<Vec<Accepted>, AcceptError>;
-    fn register(&mut self, tcp_stream: TcpStream) -> Result<(), (TcpStream, Errno)>;
+    fn register(
+        &mut self,
+        tcp_stream: TcpStream,
+        data: Option<AcceptorData>,
+    ) -> Result<(), (TcpStream, Errno)>;
 }
 
 #[cfg(any(target_os = "linux"))]
@@ -150,7 +164,7 @@ impl<'a> EpollAcceptor<'a> {
 pub struct KqueueAcceptor<'a> {
     kqueue: Kqueue,
     tcp_listener: &'a TcpListener,
-    new_conn: Vec<TcpStream>,
+    new_conn: Vec<(TcpStream, Option<AcceptorData>)>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -160,7 +174,7 @@ impl Acceptor for KqueueAcceptor<'_> {
             .new_conn
             .drain(0..)
             .into_iter()
-            .map(|stream| {
+            .map(|(stream, data)| {
                 let raw_fd = stream.into_raw_fd();
                 KEvent::new(
                     raw_fd as usize,
@@ -168,7 +182,7 @@ impl Acceptor for KqueueAcceptor<'_> {
                     EvFlags::EV_ADD | EvFlags::EV_ENABLE | EvFlags::EV_ONESHOT,
                     FilterFlag::empty(),
                     0,
-                    0,
+                    data.unwrap_or(0),
                 )
             })
             .collect();
@@ -230,14 +244,18 @@ impl Acceptor for KqueueAcceptor<'_> {
             let peer_addr = stream.peer_addr().map_err(|e| {
                 AcceptError::AcceptError(Errno::from_raw(e.raw_os_error().unwrap_or_default()))
             })?;
-            result.push(Accepted::Ready(stream, peer_addr));
+            result.push(Accepted::Ready(stream, peer_addr, event.udata()));
         }
 
         return Ok(result);
     }
 
-    fn register(&mut self, tcp_stream: TcpStream) -> Result<(), (TcpStream, Errno)> {
-        self.new_conn.push(tcp_stream);
+    fn register(
+        &mut self,
+        tcp_stream: TcpStream,
+        data: Option<AcceptorData>,
+    ) -> Result<(), (TcpStream, Errno)> {
+        self.new_conn.push((tcp_stream, data));
         return Ok(());
     }
 }
@@ -378,7 +396,7 @@ mod tests {
         match connected_events.into_iter().next().unwrap() {
             Accepted::Connected(stream, peer_addr) => {
                 assert_eq!(peer_addr, client.local_addr().unwrap());
-                acceptor.register(stream).unwrap();
+                acceptor.register(stream, None).unwrap();
             }
             _ => panic!("Expected Accepted::Connected"),
         }
@@ -387,7 +405,7 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         match &events[0] {
-            Accepted::Ready(stream, peer_addr) => {
+            Accepted::Ready(stream, peer_addr, _) => {
                 assert_eq!(*peer_addr, client.local_addr().unwrap());
                 let mut stream_clone = stream.try_clone().unwrap();
                 let mut buf = [0u8; 4];
@@ -416,9 +434,9 @@ mod tests {
             for event in events {
                 match event {
                     Accepted::Connected(stream, _) => {
-                        acceptor.register(stream).unwrap();
+                        acceptor.register(stream, None).unwrap();
                     }
-                    Accepted::Ready(_, peer_addr) => {
+                    Accepted::Ready(_, peer_addr, _) => {
                         accepted_addrs.push(peer_addr);
                     }
                     _ => {}
@@ -503,7 +521,7 @@ mod tests {
         match connected_events.into_iter().next().unwrap() {
             Accepted::Connected(stream, peer_addr) => {
                 assert_eq!(peer_addr, client.local_addr().unwrap());
-                acceptor.register(stream).unwrap();
+                acceptor.register(stream, None).unwrap();
             }
             _ => panic!("Expected Accepted::Connected"),
         }
@@ -512,7 +530,7 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         let stream = match events.into_iter().next().unwrap() {
-            Accepted::Ready(mut stream, peer_addr) => {
+            Accepted::Ready(mut stream, peer_addr, _) => {
                 assert_eq!(peer_addr, client.local_addr().unwrap());
                 let mut buf = [0u8; 4];
                 stream.read_exact(&mut buf).unwrap();
@@ -522,14 +540,14 @@ mod tests {
             _ => panic!("Expected Accepted::Ready"),
         };
 
-        acceptor.register(stream).unwrap();
+        acceptor.register(stream, None).unwrap();
         client.write_all(b"pong").unwrap();
 
         let events2 = acceptor.accept(500).unwrap();
         assert_eq!(events2.len(), 1);
 
         match events2.into_iter().next().unwrap() {
-            Accepted::Ready(mut stream2, peer_addr) => {
+            Accepted::Ready(mut stream2, peer_addr, _) => {
                 assert_eq!(peer_addr, client.local_addr().unwrap());
                 let mut buf = [0u8; 4];
                 stream2.read_exact(&mut buf).unwrap();

@@ -1,5 +1,6 @@
 use args::Args;
 use clap::Parser;
+use httprs::http::header::keep_alive;
 use nix::unistd::getpid;
 use std::cmp::min;
 use std::io::{Read, Write};
@@ -74,6 +75,8 @@ impl Handler for SimpleHandler {
                 }
             }
         }
+
+        res.set_header(keep_alive(HttpHeaderValue::Str("max=5, timeout=10")));
     }
 }
 

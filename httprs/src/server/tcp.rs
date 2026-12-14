@@ -19,7 +19,7 @@ use crate::server::{
     Error,
     acceptor::{
         Accepted::{self},
-        Acceptor,
+        Acceptor, AcceptorData,
     },
     manager::ConnectionManager,
 };
@@ -56,7 +56,7 @@ impl Worker for TcpWorker<'_> {
         let mut acceptor = KqueueAcceptor::new(&context.listener, &context.sigset).unwrap();
 
         let mut cm = match self.default_lifetime {
-            ConnectionLifetime::Time(d) => ConnectionManager::new(d),
+            ConnectionLifetime::Time(d, _) => ConnectionManager::new(d),
             ConnectionLifetime::Onetime => ConnectionManager::new(Duration::from_secs(1)),
         };
 
@@ -66,9 +66,13 @@ impl Worker for TcpWorker<'_> {
                     log::trace!(target: "TcpWorker::run", "Accepted event: {}", &accepted.len());
                     for event in accepted {
                         match event {
-                            Accepted::Ready(stream, addr) => {
+                            Accepted::Ready(stream, addr, data) => {
                                 cm.remove(&stream);
-                                let lifetime = match self.tcp_process.process(&stream, &addr) {
+                                let lifetime = match self.tcp_process.process(
+                                    &stream,
+                                    &addr,
+                                    if data > 0 { Some(data) } else { None },
+                                ) {
                                     Ok(res) => {
                                         log::info!("{} r:{} o:{}", addr, res.readed, res.written);
                                         res.lifetime
@@ -86,9 +90,9 @@ impl Worker for TcpWorker<'_> {
                                         cm.remove(&stream);
                                         drop(stream);
                                     }
-                                    ConnectionLifetime::Time(d) => {
+                                    ConnectionLifetime::Time(d, data) => {
                                         cm.update_with_time(&stream, d);
-                                        if let Err((stream, e)) = acceptor.register(stream) {
+                                        if let Err((stream, e)) = acceptor.register(stream, data) {
                                             log::warn!("reregister failed {:?}", e);
                                             cm.remove(&stream);
                                         }
@@ -104,7 +108,7 @@ impl Worker for TcpWorker<'_> {
                                 let _ = stream.set_read_timeout(Some(self.timeout));
                                 log::trace!(target: "TcpWorker::run", "Connected: {}", addr);
                                 cm.update(&stream);
-                                if let Err((stream, e)) = acceptor.register(stream) {
+                                if let Err((stream, e)) = acceptor.register(stream, None) {
                                     log::warn!("register failed {:?}", e);
                                     cm.remove(&stream);
                                 }
@@ -181,7 +185,7 @@ impl<'a> TcpWorker<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConnectionLifetime {
     Onetime,
-    Time(Duration),
+    Time(Duration, Option<AcceptorData>),
 }
 
 #[derive(Debug)]
@@ -193,8 +197,12 @@ pub struct ProcessResult {
 
 #[allow(dead_code)]
 pub trait Process {
-    fn process(&self, stream: &TcpStream, client_addr: &SocketAddr)
-    -> Result<ProcessResult, Error>;
+    fn process(
+        &self,
+        stream: &TcpStream,
+        client_addr: &SocketAddr,
+        data: Option<AcceptorData>,
+    ) -> Result<ProcessResult, Error>;
 
     fn name(&self) -> String {
         return "process".to_string();
@@ -222,6 +230,7 @@ mod test {
     use crate::{
         server::{
             Error,
+            acceptor::AcceptorData,
             tcp::{ConnectionLifetime, Process, ProcessResult, TcpWorker, TcpWorkerContext},
         },
         worker::Worker,
@@ -238,7 +247,7 @@ mod test {
 
         let t = std::thread::spawn(move || {
             let (stream, remote_addr) = listener.accept().unwrap();
-            process.process(&stream, &remote_addr)
+            process.process(&stream, &remote_addr, None)
         });
 
         let mut client = std::net::TcpStream::connect(local_addr).unwrap();
@@ -271,6 +280,7 @@ mod test {
             &self,
             mut stream: &std::net::TcpStream,
             client: &SocketAddr,
+            _data: Option<AcceptorData>,
         ) -> Result<ProcessResult, Error> {
             let pid = nix::unistd::getpid();
             let mut all_readed = 0;
@@ -375,6 +385,7 @@ mod test {
             &self,
             stream: &TcpStream,
             client_addr: &SocketAddr,
+            _data: Option<AcceptorData>,
         ) -> Result<ProcessResult, Error> {
             let mut stream_ref = stream;
             let line = read_line_raw(&mut stream_ref)
@@ -517,13 +528,13 @@ mod test {
 
     #[test]
     fn test_worker_reuses_connection_until_onetime_close() {
-        let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5)));
+        let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5), None));
         let mut expected_client_addr = None;
 
         run_with_worker(
             &process,
             Duration::from_secs(2),
-            ConnectionLifetime::Time(Duration::from_secs(5)),
+            ConnectionLifetime::Time(Duration::from_secs(5), None),
             |addr| {
                 let mut client = TcpStream::connect(addr).unwrap();
                 client
@@ -557,13 +568,13 @@ mod test {
     #[test]
     fn test_worker_expires_idle_reused_connection() {
         let lifetime = Duration::from_millis(100);
-        let process = LineProcess::new(ConnectionLifetime::Time(lifetime));
+        let process = LineProcess::new(ConnectionLifetime::Time(lifetime, None));
         let mut expected_client_addr = None;
 
         run_with_worker(
             &process,
             Duration::from_secs(2),
-            ConnectionLifetime::Time(lifetime),
+            ConnectionLifetime::Time(lifetime, None),
             |addr| {
                 let mut client = TcpStream::connect(addr).unwrap();
                 client
@@ -594,12 +605,12 @@ mod test {
 
     #[test]
     fn test_worker_closes_reused_connection_on_process_error() {
-        let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5)));
+        let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5), None));
 
         run_with_worker(
             &process,
             Duration::from_secs(2),
-            ConnectionLifetime::Time(Duration::from_secs(5)),
+            ConnectionLifetime::Time(Duration::from_secs(5), None),
             |addr| {
                 let mut client = TcpStream::connect(addr).unwrap();
                 client

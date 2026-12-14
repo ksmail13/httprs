@@ -20,6 +20,7 @@ use crate::{
     server::{
         self,
         Error::{IoFail, ParseFail},
+        acceptor::AcceptorData,
         tcp::{ConnectionLifetime, Process, ProcessResult},
     },
 };
@@ -50,6 +51,7 @@ where
         &self,
         stream: &TcpStream,
         client_addr: &std::net::SocketAddr,
+        data_opt: Option<AcceptorData>,
     ) -> Result<ProcessResult, server::Error> {
         if let Err(e) = stream.set_nonblocking(false) {
             log::warn!("accepted stream fail to set blocking {}", e);
@@ -107,7 +109,15 @@ where
                 .map(Duration::from_secs);
             match timeout {
                 Some(d) => {
-                    Connection::KeepAlive(ka_value.get("max").and_then(|v| (*v).parse().ok()), d)
+                    let before_cnt: Option<u32> = data_opt.map(|d| d as u32);
+                    let process_cnt = ka_value.get("max").and_then(|v| (*v).parse().ok());
+                    let cnt_opt: Option<u32> = if before_cnt.unwrap_or(0) < process_cnt.unwrap_or(0)
+                    {
+                        process_cnt
+                    } else {
+                        before_cnt.map(|cnt| cnt - 1)
+                    };
+                    Connection::KeepAlive(cnt_opt, d)
                 }
                 None => {
                     log::warn!("Invalid keep-alive parameter {}", v.to_str());
@@ -136,7 +146,7 @@ where
                 };
                 response.set_header(keep_alive(HttpHeaderValue::String(ka_value)));
 
-                ConnectionLifetime::Time(d)
+                ConnectionLifetime::Time(d, cnt_opt.map(|cnt| cnt as AcceptorData))
             }
         };
 
@@ -381,7 +391,7 @@ mod test {
         collections::HashMap,
         io::{Cursor, Read, Write},
         net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-        sync::mpsc,
+        sync::{Mutex, mpsc},
         thread,
         time::Duration,
     };
@@ -595,7 +605,7 @@ mod test {
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
 
-        let result = http1.process(&server, &client_addr).unwrap();
+        let result = http1.process(&server, &client_addr, None).unwrap();
         assert_eq!(result.lifetime, ConnectionLifetime::Onetime);
 
         let resp = read_http_response(&mut client);
@@ -626,10 +636,10 @@ mod test {
                 .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
 
-            let result = http1.process(&server, &client_addr).unwrap();
+            let result = http1.process(&server, &client_addr, None).unwrap();
             assert_eq!(
                 result.lifetime,
-                ConnectionLifetime::Time(Duration::from_secs(15))
+                ConnectionLifetime::Time(Duration::from_secs(15), None)
             );
 
             let resp = read_http_response(&mut client);
@@ -656,10 +666,10 @@ mod test {
                 .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
 
-            let result = http1.process(&server, &client_addr).unwrap();
+            let result = http1.process(&server, &client_addr, None).unwrap();
             assert_eq!(
                 result.lifetime,
-                ConnectionLifetime::Time(Duration::from_secs(30))
+                ConnectionLifetime::Time(Duration::from_secs(30), Some(100))
             );
 
             let resp = read_http_response(&mut client);
@@ -688,10 +698,10 @@ mod test {
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
 
-        let result = http1.process(&server, &client_addr).unwrap();
+        let result = http1.process(&server, &client_addr, None).unwrap();
         assert_eq!(
             result.lifetime,
-            ConnectionLifetime::Time(Duration::from_secs(20))
+            ConnectionLifetime::Time(Duration::from_secs(20), Some(5))
         );
 
         let resp = read_http_response(&mut client);
@@ -723,10 +733,10 @@ mod test {
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
 
-        let result = http1.process(&server, &client_addr).unwrap();
+        let result = http1.process(&server, &client_addr, None).unwrap();
         assert_eq!(
             result.lifetime,
-            ConnectionLifetime::Time(Duration::from_secs(12))
+            ConnectionLifetime::Time(Duration::from_secs(12), None)
         );
 
         let resp = read_http_response(&mut client);
@@ -757,7 +767,7 @@ mod test {
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
 
-        let result = http1.process(&server, &client_addr).unwrap();
+        let result = http1.process(&server, &client_addr, None).unwrap();
         assert_eq!(result.lifetime, ConnectionLifetime::Onetime);
 
         let resp = read_http_response(&mut client);
@@ -796,10 +806,10 @@ mod test {
         client
             .write_all(b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
-        let res1 = http1.process(&server, &client_addr).unwrap();
+        let res1 = http1.process(&server, &client_addr, None).unwrap();
         assert_eq!(
             res1.lifetime,
-            ConnectionLifetime::Time(Duration::from_secs(10))
+            ConnectionLifetime::Time(Duration::from_secs(10), None)
         );
         let resp1 = read_http_response(&mut client);
         assert_eq!(resp1.body, "/first:");
@@ -812,10 +822,10 @@ mod test {
         client
             .write_all(b"POST /second HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody")
             .unwrap();
-        let res2 = http1.process(&server, &client_addr).unwrap();
+        let res2 = http1.process(&server, &client_addr, None).unwrap();
         assert_eq!(
             res2.lifetime,
-            ConnectionLifetime::Time(Duration::from_secs(10))
+            ConnectionLifetime::Time(Duration::from_secs(10), None)
         );
         let resp2 = read_http_response(&mut client);
         assert_eq!(resp2.body, "/second:body");
@@ -826,7 +836,7 @@ mod test {
 
         // Clean client shutdown -> EOF without spurious 400 Bad Request
         client.shutdown(Shutdown::Write).unwrap();
-        let res3 = http1.process(&server, &client_addr);
+        let res3 = http1.process(&server, &client_addr, None);
         assert!(matches!(res3, Err(crate::server::Error::EOF)));
         drop(server);
 
@@ -834,8 +844,29 @@ mod test {
         assert_eq!(client.read(&mut eof_buf).unwrap(), 0);
     }
 
+    static E2E_SIGNAL_LOCK: Mutex<()> = Mutex::new(());
+
+    struct WorkerSignalGuard {
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        worker_tid: nix::libc::pthread_t,
+    }
+
+    impl Drop for WorkerSignalGuard {
+        fn drop(&mut self) {
+            #[cfg(any(target_os = "linux"))]
+            unsafe {
+                nix::libc::pthread_kill(self.worker_tid, nix::libc::SIGURG);
+            }
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+            {
+                let _ = nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGURG);
+            }
+        }
+    }
+
     #[test]
     fn test_http1_keepalive_end_to_end_with_tcp_worker() {
+        let _lock = E2E_SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -866,7 +897,7 @@ mod test {
                     Duration::from_secs(2),
                     addr.to_string(),
                     &http1,
-                    ConnectionLifetime::Time(Duration::from_secs(5)),
+                    ConnectionLifetime::Time(Duration::from_secs(5), None),
                 );
                 let mut context = TcpWorkerContext { listener, sigset };
                 worker.run(&mut context);
@@ -874,6 +905,7 @@ mod test {
             });
 
             let worker_tid = rx.recv().unwrap();
+            let signal_guard = WorkerSignalGuard { worker_tid };
 
             let mut client = TcpStream::connect(addr).unwrap();
             client
@@ -921,16 +953,471 @@ mod test {
             let mut eof_buf = [0u8; 1];
             assert_eq!(client.read(&mut eof_buf).unwrap(), 0);
 
-            #[cfg(any(target_os = "linux"))]
-            unsafe {
-                nix::libc::pthread_kill(worker_tid, nix::libc::SIGURG);
-            }
-            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-            {
-                let _ = worker_tid;
-                nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGURG).unwrap();
-            }
+            drop(signal_guard);
+            handle.join().unwrap();
+        });
+    }
 
+    #[test]
+    fn test_process_keepalive_handler_connection_header_branches() {
+        // 1. Handler sets `Connection: Keep-Alive` (mixed case) without `Keep-Alive` header
+        {
+            let handler = make_handler(|_req, res| {
+                res.set_header(connection(HttpHeaderValue::Str("Keep-Alive")));
+                let _ = res.write_all(b"ka");
+            });
+            let http1 = Http1::new(
+                1024,
+                Connection::KeepAlive(None, Duration::from_secs(15)),
+                &handler,
+            );
+            let (mut client, server, client_addr) = create_tcp_pair();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+
+            let result = http1.process(&server, &client_addr, None).unwrap();
+            assert_eq!(
+                result.lifetime,
+                ConnectionLifetime::Time(Duration::from_secs(15), None)
+            );
+            let resp = read_http_response(&mut client);
+            assert_eq!(
+                resp.headers.get("connection").map(String::as_str),
+                Some("keep-alive")
+            );
+            assert_eq!(
+                resp.headers.get("keep-alive").map(String::as_str),
+                Some("timeout=15")
+            );
+        }
+
+        // 2. Handler sets both `Connection: CLOSE` and `Keep-Alive: timeout=20, max=5` -> close wins
+        {
+            let handler = make_handler(|_req, res| {
+                res.set_header(connection(HttpHeaderValue::Str("CLOSE")));
+                res.set_header(keep_alive(HttpHeaderValue::Str("timeout=20, max=5")));
+                let _ = res.write_all(b"close-wins");
+            });
+            let http1 = Http1::new(
+                1024,
+                Connection::KeepAlive(None, Duration::from_secs(15)),
+                &handler,
+            );
+            let (mut client, server, client_addr) = create_tcp_pair();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+
+            let result = http1.process(&server, &client_addr, None).unwrap();
+            assert_eq!(result.lifetime, ConnectionLifetime::Onetime);
+            let resp = read_http_response(&mut client);
+            assert_eq!(
+                resp.headers.get("connection").map(String::as_str),
+                Some("close")
+            );
+        }
+
+        // 3. Handler sets unknown `Connection: upgrade` without `Keep-Alive` header -> close
+        {
+            let handler = make_handler(|_req, res| {
+                res.set_header(connection(HttpHeaderValue::Str("upgrade")));
+                let _ = res.write_all(b"unknown");
+            });
+            let http1 = Http1::new(
+                1024,
+                Connection::KeepAlive(None, Duration::from_secs(15)),
+                &handler,
+            );
+            let (mut client, server, client_addr) = create_tcp_pair();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+
+            let result = http1.process(&server, &client_addr, None).unwrap();
+            assert_eq!(result.lifetime, ConnectionLifetime::Onetime);
+            let resp = read_http_response(&mut client);
+            assert_eq!(
+                resp.headers.get("connection").map(String::as_str),
+                Some("close")
+            );
+        }
+
+        // 4. Handler sets `Keep-Alive: max=5` (missing `timeout`) -> falls back to self.connection
+        {
+            let handler = make_handler(|_req, res| {
+                res.set_header(keep_alive(HttpHeaderValue::Str("max=5")));
+                let _ = res.write_all(b"missing-timeout");
+            });
+            let http1 = Http1::new(
+                1024,
+                Connection::KeepAlive(None, Duration::from_secs(12)),
+                &handler,
+            );
+            let (mut client, server, client_addr) = create_tcp_pair();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+
+            let result = http1.process(&server, &client_addr, None).unwrap();
+            assert_eq!(
+                result.lifetime,
+                ConnectionLifetime::Time(Duration::from_secs(12), None)
+            );
+            let resp = read_http_response(&mut client);
+            assert_eq!(
+                resp.headers.get("connection").map(String::as_str),
+                Some("keep-alive")
+            );
+            assert_eq!(
+                resp.headers.get("keep-alive").map(String::as_str),
+                Some("timeout=12")
+            );
+        }
+
+        // 5. Handler sets `Keep-Alive: max=5, timeout=10` (reversed parameter order)
+        {
+            let handler = make_handler(|_req, res| {
+                res.set_header(keep_alive(HttpHeaderValue::Str("max=5, timeout=10")));
+                let _ = res.write_all(b"reversed");
+            });
+            let http1 = Http1::new(1024, Connection::Close, &handler);
+            let (mut client, server, client_addr) = create_tcp_pair();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+
+            let result = http1.process(&server, &client_addr, None).unwrap();
+            assert_eq!(
+                result.lifetime,
+                ConnectionLifetime::Time(Duration::from_secs(10), Some(5))
+            );
+            let resp = read_http_response(&mut client);
+            assert_eq!(
+                resp.headers.get("connection").map(String::as_str),
+                Some("keep-alive")
+            );
+            assert_eq!(
+                resp.headers.get("keep-alive").map(String::as_str),
+                Some("timeout=10, max=5")
+            );
+        }
+    }
+
+    #[test]
+    fn test_process_keepalive_handler_max_decrements_and_closes() {
+        let handler = make_handler(|req, res| {
+            res.set_header(keep_alive(HttpHeaderValue::Str("max=3, timeout=10")));
+            let _ = write!(res, "{}", req.path());
+        });
+        let http1 = Http1::new(1024, Connection::Close, &handler);
+        let (mut client, server, client_addr) = create_tcp_pair();
+
+        // Req 1: data_opt = None -> max=3
+        client
+            .write_all(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res1 = http1.process(&server, &client_addr, None).unwrap();
+        assert_eq!(
+            res1.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10), Some(3))
+        );
+        let resp1 = read_http_response(&mut client);
+        assert_eq!(
+            resp1.headers.get("connection").map(String::as_str),
+            Some("keep-alive")
+        );
+        assert_eq!(
+            resp1.headers.get("keep-alive").map(String::as_str),
+            Some("timeout=10, max=3")
+        );
+
+        // Req 2: data_opt = Some(3) -> max=2
+        client
+            .write_all(b"GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res2 = http1.process(&server, &client_addr, Some(3)).unwrap();
+        assert_eq!(
+            res2.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10), Some(2))
+        );
+        let resp2 = read_http_response(&mut client);
+        assert_eq!(
+            resp2.headers.get("connection").map(String::as_str),
+            Some("keep-alive")
+        );
+        assert_eq!(
+            resp2.headers.get("keep-alive").map(String::as_str),
+            Some("timeout=10, max=2")
+        );
+
+        // Req 3: data_opt = Some(2) -> max=1
+        client
+            .write_all(b"GET /3 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res3 = http1.process(&server, &client_addr, Some(2)).unwrap();
+        assert_eq!(
+            res3.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10), Some(1))
+        );
+        let resp3 = read_http_response(&mut client);
+        assert_eq!(
+            resp3.headers.get("connection").map(String::as_str),
+            Some("keep-alive")
+        );
+        assert_eq!(
+            resp3.headers.get("keep-alive").map(String::as_str),
+            Some("timeout=10, max=1")
+        );
+
+        // Req 4: data_opt = Some(1) -> Onetime, Connection: close
+        client
+            .write_all(b"GET /4 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res4 = http1.process(&server, &client_addr, Some(1)).unwrap();
+        assert_eq!(res4.lifetime, ConnectionLifetime::Onetime);
+        let resp4 = read_http_response(&mut client);
+        assert_eq!(
+            resp4.headers.get("connection").map(String::as_str),
+            Some("close")
+        );
+    }
+
+    #[test]
+    fn test_process_default_keepalive_max_decrements_and_closes() {
+        let handler = make_handler(|req, res| {
+            let _ = write!(res, "{}", req.path());
+        });
+        let http1 = Http1::new(
+            1024,
+            Connection::KeepAlive(Some(2), Duration::from_secs(10)),
+            &handler,
+        );
+        let (mut client, server, client_addr) = create_tcp_pair();
+
+        // Req 1: data_opt = None -> max=2
+        client
+            .write_all(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res1 = http1.process(&server, &client_addr, None).unwrap();
+        assert_eq!(
+            res1.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10), Some(2))
+        );
+        let resp1 = read_http_response(&mut client);
+        assert_eq!(
+            resp1.headers.get("keep-alive").map(String::as_str),
+            Some("timeout=10, max=2")
+        );
+
+        // Req 2: data_opt = Some(2) -> max=1
+        client
+            .write_all(b"GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res2 = http1.process(&server, &client_addr, Some(2)).unwrap();
+        assert_eq!(
+            res2.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10), Some(1))
+        );
+        let resp2 = read_http_response(&mut client);
+        assert_eq!(
+            resp2.headers.get("keep-alive").map(String::as_str),
+            Some("timeout=10, max=1")
+        );
+
+        // Req 3: data_opt = Some(1) -> Onetime, Connection: close
+        client
+            .write_all(b"GET /3 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res3 = http1.process(&server, &client_addr, Some(1)).unwrap();
+        assert_eq!(res3.lifetime, ConnectionLifetime::Onetime);
+        let resp3 = read_http_response(&mut client);
+        assert_eq!(
+            resp3.headers.get("connection").map(String::as_str),
+            Some("close")
+        );
+    }
+
+    #[test]
+    fn test_process_keepalive_handler_timeout_only_with_prior_count() {
+        let handler = make_handler(|req, res| {
+            res.set_header(keep_alive(HttpHeaderValue::Str("timeout=10")));
+            let _ = write!(res, "{}", req.path());
+        });
+        let http1 = Http1::new(1024, Connection::Close, &handler);
+        let (mut client, server, client_addr) = create_tcp_pair();
+
+        // data_opt = Some(3) -> decrements to 2
+        client
+            .write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res1 = http1.process(&server, &client_addr, Some(3)).unwrap();
+        assert_eq!(
+            res1.lifetime,
+            ConnectionLifetime::Time(Duration::from_secs(10), Some(2))
+        );
+        let resp1 = read_http_response(&mut client);
+        assert_eq!(
+            resp1.headers.get("keep-alive").map(String::as_str),
+            Some("timeout=10, max=2")
+        );
+
+        // data_opt = Some(1) -> closes
+        client
+            .write_all(b"GET /b HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let res2 = http1.process(&server, &client_addr, Some(1)).unwrap();
+        assert_eq!(res2.lifetime, ConnectionLifetime::Onetime);
+        let resp2 = read_http_response(&mut client);
+        assert_eq!(
+            resp2.headers.get("connection").map(String::as_str),
+            Some("close")
+        );
+    }
+
+    #[test]
+    fn test_process_keepalive_zero_max_closes_cleanly() {
+        // 1. Handler sets `Keep-Alive: timeout=10, max=0` with data_opt = None -> closes immediately
+        {
+            let handler = make_handler(|_req, res| {
+                res.set_header(keep_alive(HttpHeaderValue::Str("timeout=10, max=0")));
+                let _ = res.write_all(b"zero-max");
+            });
+            let http1 = Http1::new(1024, Connection::Close, &handler);
+            let (mut client, server, client_addr) = create_tcp_pair();
+
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let res = http1.process(&server, &client_addr, None).unwrap();
+            assert_eq!(res.lifetime, ConnectionLifetime::Onetime);
+            let resp = read_http_response(&mut client);
+            assert_eq!(
+                resp.headers.get("connection").map(String::as_str),
+                Some("close")
+            );
+        }
+
+        // 2. Handler sets `Keep-Alive: timeout=10` with data_opt = Some(0) -> closes without underflow
+        {
+            let handler = make_handler(|_req, res| {
+                res.set_header(keep_alive(HttpHeaderValue::Str("timeout=10")));
+                let _ = res.write_all(b"zero-prior");
+            });
+            let http1 = Http1::new(1024, Connection::Close, &handler);
+            let (mut client, server, client_addr) = create_tcp_pair();
+
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let res = http1.process(&server, &client_addr, Some(0)).unwrap();
+            assert_eq!(res.lifetime, ConnectionLifetime::Onetime);
+            let resp = read_http_response(&mut client);
+            assert_eq!(
+                resp.headers.get("connection").map(String::as_str),
+                Some("close")
+            );
+        }
+    }
+
+    #[test]
+    fn test_http1_keepalive_max_end_to_end_with_tcp_worker() {
+        let _lock = E2E_SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+
+        thread::scope(|s| {
+            let handle = s.spawn(move || {
+                let mut sigset = SigSet::empty();
+                sigset.add(Signal::SIGURG);
+                sigset.thread_block().unwrap();
+
+                let tid = unsafe { nix::libc::pthread_self() };
+                tx.send(tid).unwrap();
+
+                let handler = make_handler(|req, res| {
+                    res.set_header(keep_alive(HttpHeaderValue::Str("max=3, timeout=5")));
+                    let _ = write!(res, "path={}", req.path());
+                });
+                let http1 = Http1::new(1024, Connection::Close, handler);
+                let worker = TcpWorker::new(
+                    Duration::from_secs(2),
+                    addr.to_string(),
+                    &http1,
+                    ConnectionLifetime::Time(Duration::from_secs(5), None),
+                );
+                let mut context = TcpWorkerContext { listener, sigset };
+                worker.run(&mut context);
+                worker.cleanup(&mut context);
+            });
+
+            let worker_tid = rx.recv().unwrap();
+            let signal_guard = WorkerSignalGuard { worker_tid };
+
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            // Request 1 -> max=3
+            client
+                .write_all(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let resp1 = read_http_response(&mut client);
+            assert_eq!(
+                resp1.headers.get("connection").map(String::as_str),
+                Some("keep-alive")
+            );
+            assert_eq!(
+                resp1.headers.get("keep-alive").map(String::as_str),
+                Some("timeout=5, max=3")
+            );
+
+            // Request 2 -> max=2
+            client
+                .write_all(b"GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let resp2 = read_http_response(&mut client);
+            assert_eq!(
+                resp2.headers.get("connection").map(String::as_str),
+                Some("keep-alive")
+            );
+            assert_eq!(
+                resp2.headers.get("keep-alive").map(String::as_str),
+                Some("timeout=5, max=2")
+            );
+
+            // Request 3 -> max=1
+            client
+                .write_all(b"GET /3 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let resp3 = read_http_response(&mut client);
+            assert_eq!(
+                resp3.headers.get("connection").map(String::as_str),
+                Some("keep-alive")
+            );
+            assert_eq!(
+                resp3.headers.get("keep-alive").map(String::as_str),
+                Some("timeout=5, max=1")
+            );
+
+            // Request 4 -> connection: close and server closes socket
+            client
+                .write_all(b"GET /4 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let resp4 = read_http_response(&mut client);
+            assert_eq!(
+                resp4.headers.get("connection").map(String::as_str),
+                Some("close")
+            );
+
+            let mut eof_buf = [0u8; 1];
+            assert_eq!(client.read(&mut eof_buf).unwrap(), 0);
+
+            drop(signal_guard);
             handle.join().unwrap();
         });
     }
