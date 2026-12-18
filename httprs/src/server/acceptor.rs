@@ -99,13 +99,18 @@ impl Acceptor for EpollAcceptor<'_> {
                     let (tcp_stream, socket_addr) = accept_res.unwrap();
                     Ok(Accepted::Connected(tcp_stream, socket_addr))
                 } else if e.data() == 1 {
-                    let sig = self
+                    let sig_opt = self
                         .signal_fd
                         .read_signal()
-                        .map_err(|e| AcceptError::AcceptError(e))?;
-                    let signal = Signal::try_from(sig.expect("signal must exist").ssi_signo as i32)
-                        .map_err(|e| AcceptError::AcceptError(e))?;
-                    Ok(Accepted::Signal(signal))
+                        .map_err(AcceptError::AcceptError)?;
+                    match sig_opt {
+                        Some(sig) => {
+                            let signal = Signal::try_from(sig.ssi_signo as i32)
+                                .map_err(AcceptError::AcceptError)?;
+                            Ok(Accepted::Signal(signal))
+                        }
+                        None => Ok(Accepted::Timeout),
+                    }
                 } else {
                     let stream_fd = e.data() as i32;
                     let stream = unsafe { TcpStream::from_raw_fd(stream_fd) };
