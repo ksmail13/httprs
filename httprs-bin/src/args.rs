@@ -15,4 +15,6 @@ pub struct Args {
     pub timeout_ms: u64,
     #[arg(long, default_value_t = 8196)]
     pub max_header_size: usize,
+    #[arg(short, long, default_value_t = 0)]
+    pub keepalive_sec: u64,
 }

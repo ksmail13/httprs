@@ -1,11 +1,12 @@
 use std::fmt::Display;
 
 use crate::{
-    server::tcp::KeepAlive,
+    server::tcp::ConnectionLifetime,
     worker::{AnyWorker, WorkerGroup, helper::ProcessManager, manager::WorkerManager},
 };
 
 pub mod acceptor;
+pub mod manager;
 pub mod tcp;
 
 pub struct ServerWorkerInfo<'a> {
@@ -43,11 +44,12 @@ impl<'a> Server<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 #[allow(dead_code)]
 pub enum Error {
-    ParseFail(KeepAlive, String),
-    IoFail(KeepAlive, String),
+    ParseFail(ConnectionLifetime, String),
+    IoFail(ConnectionLifetime, String),
+    EOF,
 }
 
 impl std::error::Error for Error {}
@@ -57,15 +59,19 @@ impl Display for Error {
         match self {
             Self::ParseFail(_, m) => write!(f, "ParseFail : {}", m),
             Self::IoFail(_, m) => write!(f, "IoFail : {}", m),
+            Self::EOF => write!(f, "EOF"),
         }
     }
 }
 
-impl Into<KeepAlive> for Error {
-    fn into(self) -> KeepAlive {
+impl Into<ConnectionLifetime> for Error {
+    fn into(self) -> ConnectionLifetime {
         match self {
-            Self::ParseFail(ka, _) => ka,
-            Self::IoFail(ka, _) => ka,
+            Self::ParseFail(lt, _) => lt,
+            Self::IoFail(lt, _) => lt,
+            Self::EOF => ConnectionLifetime::Onetime,
         }
     }
 }
+
+pub type Result<T> = std::result::Result<T, Error>;
