@@ -76,7 +76,7 @@ impl Handler for SimpleHandler {
             }
         }
 
-        res.set_header(keep_alive(HttpHeaderValue::Str("max=5, timeout=10")));
+        res.set_header(keep_alive(HttpHeaderValue::Str("timeout=10")));
     }
 }
 

@@ -1,19 +1,26 @@
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::ffi::c_long;
 use std::io::ErrorKind::WouldBlock;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
-use std::os::fd::IntoRawFd;
-use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(any(target_os = "linux"))]
+use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::sync::{
+    Arc,
+    mpsc::{Receiver, Sender, channel},
+};
+#[cfg(any(target_os = "linux"))]
+use std::collections::HashMap;
 use std::{
     fmt::Display,
     net::{SocketAddr, TcpListener, TcpStream},
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use nix::libc::intptr_t;
 #[cfg(any(target_os = "linux"))]
 use nix::sys::{
     epoll::*,
+    eventfd::{EfdFlags, EventFd},
     signalfd::{SfdFlags, SignalFd},
 };
 use nix::{
@@ -25,6 +32,8 @@ use nix::{
     libc::timespec,
     sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue},
 };
+
+use crate::server::tcp::ConnectionLifetime;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcceptError {
@@ -43,20 +52,62 @@ impl Display for AcceptError {
     }
 }
 
-pub enum Accepted {
+pub(super) enum Accepted {
     Connected(TcpStream, SocketAddr),
-    Ready(TcpStream, SocketAddr, AcceptorData),
+    Ready(TcpStream, SocketAddr, AcceptorData, CompleteChannel),
+    Completed(TcpStream, ConnectionLifetime),
     Signal(Signal),
     Timeout,
 }
 
-#[cfg(target_os = "macos")]
+pub(super) struct CompleteChannel {
+    sender: Sender<(TcpStream, ConnectionLifetime)>,
+    #[cfg(any(target_os = "linux"))]
+    event_fd: Arc<EventFd>,
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    kqueue: Arc<Kqueue>,
+}
+
+impl CompleteChannel {
+    #[cfg(any(target_os = "linux"))]
+    pub(crate) fn new(
+        sender: Sender<(TcpStream, ConnectionLifetime)>,
+        event_fd: Arc<EventFd>,
+    ) -> Self {
+        Self { sender, event_fd }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub(crate) fn new(
+        sender: Sender<(TcpStream, ConnectionLifetime)>,
+        kqueue: Arc<Kqueue>,
+    ) -> Self {
+        Self { sender, kqueue }
+    }
+
+    pub(crate) fn complete(&self, stream: TcpStream, lifetime: ConnectionLifetime) {
+        let _ = self.sender.send((stream, lifetime));
+        #[cfg(any(target_os = "linux"))]
+        let _ = self.event_fd.write(1);
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        {
+            let trigger = [KEvent::new(
+                0,
+                EventFilter::EVFILT_USER,
+                EvFlags::empty(),
+                FilterFlag::NOTE_TRIGGER,
+                0,
+                0,
+            )];
+            let _ = self.kqueue.kevent(&trigger, &mut [], None);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub type AcceptorData = intptr_t;
 
-#[cfg(target_os = "linux")]
-pub type AcceptorData = u64;
-
-pub trait Acceptor {
+pub(super) trait Acceptor {
     fn accept(&mut self, timeout_ms: u16) -> Result<Vec<Accepted>, AcceptError>;
     fn register(
         &mut self,
@@ -70,12 +121,16 @@ pub struct EpollAcceptor<'a> {
     epoll: Epoll,
     tcp_listener: &'a TcpListener,
     signal_fd: SignalFd,
+    slab: HashMap<RawFd, AcceptorData>,
+    event_fd: Arc<EventFd>,
+    sender: Sender<(TcpStream, ConnectionLifetime)>,
+    receiver: Receiver<(TcpStream, ConnectionLifetime)>,
 }
 
 #[cfg(any(target_os = "linux"))]
 impl Acceptor for EpollAcceptor<'_> {
     fn accept(&mut self, timeout_ms: u16) -> Result<Vec<Accepted>, AcceptError> {
-        let mut events = [EpollEvent::empty(); 2];
+        let mut events = [EpollEvent::empty(); 64];
 
         let num_events = match self.epoll.wait(&mut events, timeout_ms) {
             Ok(n) => n,
@@ -83,60 +138,81 @@ impl Acceptor for EpollAcceptor<'_> {
             Err(e) => return Err(AcceptError::PollError(e)),
         };
 
-        events[..num_events]
-            .iter()
-            .map(|e| {
-                if e.data() == 0 {
-                    let accept_res = self.tcp_listener.accept();
-                    if let Err(e) = accept_res {
-                        if e.kind() == WouldBlock {
-                            return Ok(Accepted::Timeout);
-                        }
-                        return Err(AcceptError::AcceptError(Errno::from_raw(
-                            e.raw_os_error().unwrap_or(0),
-                        )));
+        let mut result = Vec::with_capacity(num_events);
+
+        for e in &events[..num_events] {
+            if e.data() == 0 {
+                let accept_res = self.tcp_listener.accept();
+                if let Err(e) = accept_res {
+                    if e.kind() == WouldBlock {
+                        result.push(Accepted::Timeout);
+                        continue;
                     }
-                    let (tcp_stream, socket_addr) = accept_res.unwrap();
-                    Ok(Accepted::Connected(tcp_stream, socket_addr))
-                } else if e.data() == 1 {
-                    let sig_opt = self
-                        .signal_fd
-                        .read_signal()
-                        .map_err(AcceptError::AcceptError)?;
-                    match sig_opt {
-                        Some(sig) => {
-                            let signal = Signal::try_from(sig.ssi_signo as i32)
-                                .map_err(AcceptError::AcceptError)?;
-                            Ok(Accepted::Signal(signal))
-                        }
-                        None => Ok(Accepted::Timeout),
-                    }
-                } else {
-                    let stream_fd = e.data() as i32;
-                    let stream = unsafe { TcpStream::from_raw_fd(stream_fd) };
-                    let _ = self.epoll.delete(&stream);
-                    let peer_addr = stream.peer_addr().map_err(|e| {
-                        AcceptError::AcceptError(Errno::from_raw(
-                            e.raw_os_error().unwrap_or_default(),
-                        ))
-                    })?;
-                    Ok(Accepted::Ready(stream, peer_addr))
+                    return Err(AcceptError::AcceptError(Errno::from_raw(
+                        e.raw_os_error().unwrap_or(0),
+                    )));
                 }
-            })
-            .collect()
+                let (tcp_stream, socket_addr) = accept_res.unwrap();
+                result.push(Accepted::Connected(tcp_stream, socket_addr));
+            } else if e.data() == 1 {
+                let sig_opt = self
+                    .signal_fd
+                    .read_signal()
+                    .map_err(AcceptError::AcceptError)?;
+                match sig_opt {
+                    Some(sig) => {
+                        let signal = Signal::try_from(sig.ssi_signo as i32)
+                            .map_err(AcceptError::AcceptError)?;
+                        result.push(Accepted::Signal(signal));
+                    }
+                    None => result.push(Accepted::Timeout),
+                }
+            } else if e.data() == 2 {
+                let _ = self.event_fd.read();
+                while let Ok((stream, lifetime)) = self.receiver.try_recv() {
+                    result.push(Accepted::Completed(stream, lifetime));
+                }
+            } else {
+                let stream_fd = e.data() as i32;
+                let stream = unsafe { TcpStream::from_raw_fd(stream_fd) };
+                let _ = self.epoll.delete(&stream);
+                let data = self.slab.remove(&stream_fd).unwrap_or(0);
+                let peer_addr = stream.peer_addr().map_err(|e| {
+                    AcceptError::AcceptError(Errno::from_raw(e.raw_os_error().unwrap_or_default()))
+                })?;
+                let channel = CompleteChannel::new(self.sender.clone(), self.event_fd.clone());
+                result.push(Accepted::Ready(stream, peer_addr, data, channel));
+            }
+        }
+
+        Ok(result)
     }
 
-    fn register(&mut self, tcp_stream: TcpStream) -> Result<(), (TcpStream, Errno)> {
-        let raw_fd = tcp_stream.as_raw_fd() as u64;
+    fn register(
+        &mut self,
+        tcp_stream: TcpStream,
+        data: Option<AcceptorData>,
+    ) -> Result<(), (TcpStream, Errno)> {
         match self.epoll.add(
             &tcp_stream,
-            EpollEvent::new(EpollFlags::EPOLLIN | EpollFlags::EPOLLONESHOT, raw_fd),
+            EpollEvent::new(
+                EpollFlags::EPOLLIN | EpollFlags::EPOLLONESHOT,
+                tcp_stream.as_raw_fd() as u64,
+            ),
         ) {
             Ok(()) => {
-                let _ = tcp_stream.into_raw_fd();
+                let fd = tcp_stream.into_raw_fd();
+                if let Some(d) = data {
+                    self.slab.insert(fd, d);
+                } else {
+                    self.slab.remove(&fd);
+                }
                 Ok(())
             }
-            Err(e) => Err((tcp_stream, e)),
+            Err(e) => {
+                self.slab.remove(&tcp_stream.as_raw_fd());
+                Err((tcp_stream, e))
+            }
         }
     }
 }
@@ -157,19 +233,33 @@ impl<'a> EpollAcceptor<'a> {
             .add(&signal_fd, EpollEvent::new(EpollFlags::EPOLLIN, 1))
             .map_err(|e| e.desc())?;
 
+        let event_fd = EventFd::from_flags(EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
+            .map_err(|e| e.desc())?;
+        epoll
+            .add(&event_fd, EpollEvent::new(EpollFlags::EPOLLIN, 2))
+            .map_err(|e| e.desc())?;
+
+        let (sender, receiver) = channel();
+
         Ok(Self {
             epoll,
             tcp_listener,
             signal_fd,
+            slab: HashMap::new(),
+            event_fd: Arc::new(event_fd),
+            sender,
+            receiver,
         })
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub struct KqueueAcceptor<'a> {
-    kqueue: Kqueue,
+    kqueue: Arc<Kqueue>,
     tcp_listener: &'a TcpListener,
     new_conn: Vec<(TcpStream, Option<AcceptorData>)>,
+    sender: Sender<(TcpStream, ConnectionLifetime)>,
+    receiver: Receiver<(TcpStream, ConnectionLifetime)>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -225,6 +315,13 @@ impl Acceptor for KqueueAcceptor<'_> {
                 continue;
             }
 
+            if event_filter == EventFilter::EVFILT_USER {
+                while let Ok((stream, lifetime)) = self.receiver.try_recv() {
+                    result.push(Accepted::Completed(stream, lifetime));
+                }
+                continue;
+            }
+
             if event.ident() == self.tcp_listener.as_raw_fd().try_into().unwrap() {
                 match self.tcp_listener.accept() {
                     Err(e) => {
@@ -249,7 +346,8 @@ impl Acceptor for KqueueAcceptor<'_> {
             let peer_addr = stream.peer_addr().map_err(|e| {
                 AcceptError::AcceptError(Errno::from_raw(e.raw_os_error().unwrap_or_default()))
             })?;
-            result.push(Accepted::Ready(stream, peer_addr, event.udata()));
+            let channel = CompleteChannel::new(self.sender.clone(), self.kqueue.clone());
+            result.push(Accepted::Ready(stream, peer_addr, event.udata(), channel));
         }
 
         return Ok(result);
@@ -270,14 +368,24 @@ impl<'a> KqueueAcceptor<'a> {
     pub fn new(tcp_listener: &'a TcpListener, sigset: &'a SigSet) -> Result<Self, &'static str> {
         let kqueue = Kqueue::new().map_err(|e| e.desc())?;
 
-        let mut event = vec![KEvent::new(
-            tcp_listener.as_raw_fd() as usize,
-            EventFilter::EVFILT_READ,
-            EvFlags::EV_ADD | EvFlags::EV_ENABLE | EvFlags::EV_RECEIPT,
-            FilterFlag::empty(),
-            0,
-            0,
-        )];
+        let mut event = vec![
+            KEvent::new(
+                tcp_listener.as_raw_fd() as usize,
+                EventFilter::EVFILT_READ,
+                EvFlags::EV_ADD | EvFlags::EV_ENABLE | EvFlags::EV_RECEIPT,
+                FilterFlag::empty(),
+                0,
+                0,
+            ),
+            KEvent::new(
+                0,
+                EventFilter::EVFILT_USER,
+                EvFlags::EV_ADD | EvFlags::EV_ENABLE | EvFlags::EV_CLEAR | EvFlags::EV_RECEIPT,
+                FilterFlag::empty(),
+                0,
+                0,
+            ),
+        ];
 
         let mut signal_events = sigset
             .iter()
@@ -306,10 +414,13 @@ impl<'a> KqueueAcceptor<'a> {
                 }),
             )
             .map_err(|e| e.desc())?;
+        let (sender, receiver) = channel();
         return Ok(Self {
-            kqueue,
+            kqueue: Arc::new(kqueue),
             tcp_listener,
             new_conn: Vec::new(),
+            sender,
+            receiver,
         });
     }
 }
@@ -410,7 +521,7 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         match &events[0] {
-            Accepted::Ready(stream, peer_addr, _) => {
+            Accepted::Ready(stream, peer_addr, _, _) => {
                 assert_eq!(*peer_addr, client.local_addr().unwrap());
                 let mut stream_clone = stream.try_clone().unwrap();
                 let mut buf = [0u8; 4];
@@ -441,7 +552,7 @@ mod tests {
                     Accepted::Connected(stream, _) => {
                         acceptor.register(stream, None).unwrap();
                     }
-                    Accepted::Ready(_, peer_addr, _) => {
+                    Accepted::Ready(_, peer_addr, _, _) => {
                         accepted_addrs.push(peer_addr);
                     }
                     _ => {}
@@ -535,7 +646,7 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         let stream = match events.into_iter().next().unwrap() {
-            Accepted::Ready(mut stream, peer_addr, _) => {
+            Accepted::Ready(mut stream, peer_addr, _, _) => {
                 assert_eq!(peer_addr, client.local_addr().unwrap());
                 let mut buf = [0u8; 4];
                 stream.read_exact(&mut buf).unwrap();
@@ -552,13 +663,59 @@ mod tests {
         assert_eq!(events2.len(), 1);
 
         match events2.into_iter().next().unwrap() {
-            Accepted::Ready(mut stream2, peer_addr, _) => {
+            Accepted::Ready(mut stream2, peer_addr, _, _) => {
                 assert_eq!(peer_addr, client.local_addr().unwrap());
                 let mut buf = [0u8; 4];
                 stream2.read_exact(&mut buf).unwrap();
                 assert_eq!(&buf, b"pong");
             }
             _ => panic!("Expected Accepted::Ready"),
+        }
+    }
+
+    #[test]
+    fn test_acceptor_data_and_complete_channel() {
+        use crate::server::tcp::ConnectionLifetime;
+
+        let listener = create_nonblocking_listener();
+        let addr = listener.local_addr().unwrap();
+        let sigset = SigSet::empty();
+        let mut acceptor = PlatformAcceptor::new(&listener, &sigset).unwrap();
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"ping").unwrap();
+
+        let connected_events = acceptor.accept(500).unwrap();
+        assert_eq!(connected_events.len(), 1);
+        match connected_events.into_iter().next().unwrap() {
+            Accepted::Connected(stream, peer_addr) => {
+                assert_eq!(peer_addr, client.local_addr().unwrap());
+                acceptor.register(stream, Some(3)).unwrap();
+            }
+            _ => panic!("Expected Accepted::Connected"),
+        }
+
+        let events = acceptor.accept(500).unwrap();
+        assert_eq!(events.len(), 1);
+        let expected_peer = client.local_addr().unwrap();
+
+        match events.into_iter().next().unwrap() {
+            Accepted::Ready(stream, peer_addr, data, channel) => {
+                assert_eq!(peer_addr, expected_peer);
+                assert_eq!(data, 3);
+                channel.complete(stream, ConnectionLifetime::Onetime);
+            }
+            _ => panic!("Expected Accepted::Ready"),
+        }
+
+        let completed_events = acceptor.accept(500).unwrap();
+        assert_eq!(completed_events.len(), 1);
+        match completed_events.into_iter().next().unwrap() {
+            Accepted::Completed(stream, lifetime) => {
+                assert_eq!(stream.peer_addr().unwrap(), expected_peer);
+                assert_eq!(lifetime, ConnectionLifetime::Onetime);
+            }
+            _ => panic!("Expected Accepted::Completed"),
         }
     }
 }

@@ -53,6 +53,10 @@ impl<'a> HttpResponse<'a> {
     pub fn header(&self) -> &HttpResponseHeader {
         &self.header
     }
+
+    pub fn remove_header(&mut self, key: &'static str) {
+        self.header.remove(key);
+    }
 }
 
 impl<'a> Write for HttpResponse<'a> {

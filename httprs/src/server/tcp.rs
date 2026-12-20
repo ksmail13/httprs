@@ -66,7 +66,7 @@ impl Worker for TcpWorker<'_> {
                     log::trace!(target: "TcpWorker::run", "Accepted event: {}", &accepted.len());
                     for event in accepted {
                         match event {
-                            Accepted::Ready(stream, addr, data) => {
+                            Accepted::Ready(stream, addr, data, channel) => {
                                 cm.remove(&stream);
                                 let lifetime = match self.tcp_process.process(
                                     &stream,
@@ -84,9 +84,12 @@ impl Worker for TcpWorker<'_> {
                                         err.into()
                                     }
                                 };
+                                channel.complete(stream, lifetime);
+                            }
+                            Accepted::Completed(stream, lifetime) => {
                                 match lifetime {
                                     ConnectionLifetime::Onetime => {
-                                        log::trace!("{} closing", addr);
+                                        log::trace!("{:?} closing", &stream.peer_addr());
                                         cm.remove(&stream);
                                         drop(stream);
                                     }
@@ -470,17 +473,25 @@ mod test {
             });
 
             let worker_tid = rx.recv().unwrap();
+            struct WorkerSignalGuard {
+                #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+                worker_tid: nix::libc::pthread_t,
+            }
+            impl Drop for WorkerSignalGuard {
+                fn drop(&mut self) {
+                    #[cfg(any(target_os = "linux"))]
+                    unsafe {
+                        nix::libc::pthread_kill(self.worker_tid, nix::libc::SIGURG);
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                    {
+                        let _ = nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGURG);
+                    }
+                }
+            }
+            let signal_guard = WorkerSignalGuard { worker_tid };
             client_fn(addr);
-
-            #[cfg(any(target_os = "linux"))]
-            unsafe {
-                nix::libc::pthread_kill(worker_tid, nix::libc::SIGURG);
-            }
-            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-            {
-                let _ = worker_tid;
-                nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGURG).unwrap();
-            }
+            drop(signal_guard);
 
             handle.join().unwrap();
         });

@@ -298,6 +298,24 @@ impl HttpResponseHeader {
 
         None
     }
+
+    pub fn remove(&mut self, key: &'static str) {
+        if let Some(index) = Self::HEADER_LIST
+            .iter()
+            .position(|&k| k.eq_ignore_ascii_case(key))
+        {
+            self.defined[index] = None;
+            return;
+        }
+
+        if let Some(idx) = self
+            .undefined
+            .iter()
+            .position(|h| h.key_str().eq_ignore_ascii_case(key))
+        {
+            self.undefined.remove(idx);
+        }
+    }
 }
 
 pub struct HttpResponseHeaderIterator<'a> {

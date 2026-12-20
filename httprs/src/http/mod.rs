@@ -89,7 +89,7 @@ where
         let res_header_keepalive = response.header().get("Keep-Alive");
         let res_header_connect = response.header().get("Connection");
 
-        let conn = if res_header_keepalive.is_none() && res_header_connect.is_none() {
+        let base_conn = if res_header_keepalive.is_none() && res_header_connect.is_none() {
             self.connection
         } else if matches!(
             res_header_connect.as_ref(),
@@ -109,15 +109,8 @@ where
                 .map(Duration::from_secs);
             match timeout {
                 Some(d) => {
-                    let before_cnt: Option<u32> = data_opt.map(|d| d as u32);
                     let process_cnt = ka_value.get("max").and_then(|v| (*v).parse().ok());
-                    let cnt_opt: Option<u32> = if before_cnt.unwrap_or(0) < process_cnt.unwrap_or(0)
-                    {
-                        process_cnt
-                    } else {
-                        before_cnt.map(|cnt| cnt - 1)
-                    };
-                    Connection::KeepAlive(cnt_opt, d)
+                    Connection::KeepAlive(process_cnt, d)
                 }
                 None => {
                     log::warn!("Invalid keep-alive parameter {}", v.to_str());
@@ -133,8 +126,26 @@ where
             Connection::Close
         };
 
+        let conn = match base_conn {
+            Connection::Close => Connection::Close,
+            Connection::KeepAlive(configured_max, d) => {
+                let before_cnt = data_opt.map(|data| data as u32);
+                let next_cnt = match (before_cnt, configured_max) {
+                    (Some(prev), Some(max)) => Some(prev.saturating_sub(1).min(max)),
+                    (Some(prev), None) => Some(prev.saturating_sub(1)),
+                    (None, Some(max)) => Some(max),
+                    (None, None) => None,
+                };
+                match next_cnt {
+                    Some(0) => Connection::Close,
+                    cnt_opt => Connection::KeepAlive(cnt_opt, d),
+                }
+            }
+        };
+
         let lifetime = match conn {
             Connection::Close => {
+                response.remove_header("Keep-Alive");
                 response.set_header(connection(HttpHeaderValue::Str("close")));
                 ConnectionLifetime::Onetime
             }
