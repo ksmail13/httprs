@@ -402,12 +402,11 @@ mod test {
         collections::HashMap,
         io::{Cursor, Read, Write},
         net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-        sync::{Mutex, mpsc},
         thread,
         time::Duration,
     };
 
-    use nix::sys::signal::{SigSet, Signal};
+    use nix::sys::signal::Signal;
 
     use crate::{
         Connection,
@@ -420,8 +419,10 @@ mod test {
             response::{HeaderSetter, HttpResponse},
             value::Error,
         },
-        server::tcp::{ConnectionLifetime, Process, TcpWorker, TcpWorkerContext},
-        worker::Worker,
+        server::{
+            acceptor::mock::MockAcceptor,
+            tcp::{ConnectionLifetime, Process, TcpWorker},
+        },
     };
 
     #[test]
@@ -855,44 +856,13 @@ mod test {
         assert_eq!(client.read(&mut eof_buf).unwrap(), 0);
     }
 
-    static E2E_SIGNAL_LOCK: Mutex<()> = Mutex::new(());
-
-    struct WorkerSignalGuard {
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-        worker_tid: nix::libc::pthread_t,
-    }
-
-    impl Drop for WorkerSignalGuard {
-        fn drop(&mut self) {
-            #[cfg(any(target_os = "linux"))]
-            unsafe {
-                nix::libc::pthread_kill(self.worker_tid, nix::libc::SIGURG);
-            }
-            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-            {
-                let _ = nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGURG);
-            }
-        }
-    }
-
     #[test]
     fn test_http1_keepalive_end_to_end_with_tcp_worker() {
-        let _lock = E2E_SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let (tx, rx) = mpsc::channel();
+        let (mut acceptor, handle) = MockAcceptor::new();
+        let (mut client, server, client_addr) = create_tcp_pair();
 
         thread::scope(|s| {
-            let handle = s.spawn(move || {
-                let mut sigset = SigSet::empty();
-                sigset.add(Signal::SIGURG);
-                sigset.thread_block().unwrap();
-
-                let tid = unsafe { nix::libc::pthread_self() };
-                tx.send(tid).unwrap();
-
+            let worker_thread = s.spawn(move || {
                 let handler = make_handler(|req, res| {
                     if req.path() == "/close" {
                         res.set_header(connection(HttpHeaderValue::Str("close")));
@@ -906,26 +876,20 @@ mod test {
                 );
                 let worker = TcpWorker::new(
                     Duration::from_secs(2),
-                    addr.to_string(),
+                    "127.0.0.1:0".to_string(),
                     &http1,
                     ConnectionLifetime::Time(Duration::from_secs(5), None),
                 );
-                let mut context = TcpWorkerContext { listener, sigset };
-                worker.run(&mut context);
-                worker.cleanup(&mut context);
+                worker.run_with_acceptor(&mut acceptor);
             });
 
-            let worker_tid = rx.recv().unwrap();
-            let signal_guard = WorkerSignalGuard { worker_tid };
-
-            let mut client = TcpStream::connect(addr).unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            handle.connect(server, client_addr);
+            assert_eq!(handle.wait_registered(), None);
 
             client
                 .write_all(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            handle.ready();
             let resp1 = read_http_response(&mut client);
             assert_eq!(resp1.status_line, "HTTP/1.1 200 OK");
             assert_eq!(
@@ -937,10 +901,12 @@ mod test {
                 Some("timeout=5")
             );
             assert_eq!(resp1.body, "path=/1");
+            assert_eq!(handle.wait_registered(), None);
 
             client
                 .write_all(b"GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            handle.ready();
             let resp2 = read_http_response(&mut client);
             assert_eq!(resp2.status_line, "HTTP/1.1 200 OK");
             assert_eq!(
@@ -948,10 +914,12 @@ mod test {
                 Some("keep-alive")
             );
             assert_eq!(resp2.body, "path=/2");
+            assert_eq!(handle.wait_registered(), None);
 
             client
                 .write_all(b"GET /close HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            handle.ready();
             let resp3 = read_http_response(&mut client);
             assert_eq!(resp3.status_line, "HTTP/1.1 200 OK");
             assert_eq!(
@@ -964,8 +932,8 @@ mod test {
             let mut eof_buf = [0u8; 1];
             assert_eq!(client.read(&mut eof_buf).unwrap(), 0);
 
-            drop(signal_guard);
-            handle.join().unwrap();
+            handle.signal(Signal::SIGINT);
+            worker_thread.join().unwrap();
         });
     }
 
@@ -1333,22 +1301,11 @@ mod test {
 
     #[test]
     fn test_http1_keepalive_max_end_to_end_with_tcp_worker() {
-        let _lock = E2E_SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let (tx, rx) = mpsc::channel();
+        let (mut acceptor, handle) = MockAcceptor::new();
+        let (mut client, server, client_addr) = create_tcp_pair();
 
         thread::scope(|s| {
-            let handle = s.spawn(move || {
-                let mut sigset = SigSet::empty();
-                sigset.add(Signal::SIGURG);
-                sigset.thread_block().unwrap();
-
-                let tid = unsafe { nix::libc::pthread_self() };
-                tx.send(tid).unwrap();
-
+            let worker_thread = s.spawn(move || {
                 let handler = make_handler(|req, res| {
                     res.set_header(keep_alive(HttpHeaderValue::Str("max=3, timeout=5")));
                     let _ = write!(res, "path={}", req.path());
@@ -1356,27 +1313,21 @@ mod test {
                 let http1 = Http1::new(1024, Connection::Close, handler);
                 let worker = TcpWorker::new(
                     Duration::from_secs(2),
-                    addr.to_string(),
+                    "127.0.0.1:0".to_string(),
                     &http1,
                     ConnectionLifetime::Time(Duration::from_secs(5), None),
                 );
-                let mut context = TcpWorkerContext { listener, sigset };
-                worker.run(&mut context);
-                worker.cleanup(&mut context);
+                worker.run_with_acceptor(&mut acceptor);
             });
 
-            let worker_tid = rx.recv().unwrap();
-            let signal_guard = WorkerSignalGuard { worker_tid };
-
-            let mut client = TcpStream::connect(addr).unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            handle.connect(server, client_addr);
+            assert_eq!(handle.wait_registered(), None);
 
             // Request 1 -> max=3
             client
                 .write_all(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            handle.ready();
             let resp1 = read_http_response(&mut client);
             assert_eq!(
                 resp1.headers.get("connection").map(String::as_str),
@@ -1386,11 +1337,13 @@ mod test {
                 resp1.headers.get("keep-alive").map(String::as_str),
                 Some("timeout=5, max=3")
             );
+            assert_eq!(handle.wait_registered(), Some(3));
 
             // Request 2 -> max=2
             client
                 .write_all(b"GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            handle.ready();
             let resp2 = read_http_response(&mut client);
             assert_eq!(
                 resp2.headers.get("connection").map(String::as_str),
@@ -1400,11 +1353,13 @@ mod test {
                 resp2.headers.get("keep-alive").map(String::as_str),
                 Some("timeout=5, max=2")
             );
+            assert_eq!(handle.wait_registered(), Some(2));
 
             // Request 3 -> max=1
             client
                 .write_all(b"GET /3 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            handle.ready();
             let resp3 = read_http_response(&mut client);
             assert_eq!(
                 resp3.headers.get("connection").map(String::as_str),
@@ -1414,11 +1369,13 @@ mod test {
                 resp3.headers.get("keep-alive").map(String::as_str),
                 Some("timeout=5, max=1")
             );
+            assert_eq!(handle.wait_registered(), Some(1));
 
             // Request 4 -> connection: close and server closes socket
             client
                 .write_all(b"GET /4 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            handle.ready();
             let resp4 = read_http_response(&mut client);
             assert_eq!(
                 resp4.headers.get("connection").map(String::as_str),
@@ -1428,8 +1385,8 @@ mod test {
             let mut eof_buf = [0u8; 1];
             assert_eq!(client.read(&mut eof_buf).unwrap(), 0);
 
-            drop(signal_guard);
-            handle.join().unwrap();
+            handle.signal(Signal::SIGINT);
+            worker_thread.join().unwrap();
         });
     }
 }

@@ -1,9 +1,12 @@
-use std::process::exit;
+use std::{
+    process::exit,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use nix::{
     errno::Errno,
     sys::{
-        signal::{Signal, kill},
+        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
         wait::{WaitStatus, wait},
     },
     unistd::{ForkResult, Pid, fork},
@@ -11,10 +14,18 @@ use nix::{
 
 use crate::worker::{WorkerGroup, error::WaitError};
 
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+extern "C" fn sigint_handler(_: i32) {
+    RUNNING.store(false, Ordering::Relaxed);
+}
+
 pub trait ChildManager {
     fn make_child(&self, group: &WorkerGroup) -> Result<Pid, Errno>;
     fn wait(&self) -> Result<Pid, WaitError>;
     fn kill(&self, pid: Pid) -> Result<Pid, Errno>;
+    fn register_signal(&self) -> Result<(), Errno>;
+    fn is_running(&self) -> bool;
 }
 
 pub struct ProcessManager;
@@ -51,5 +62,26 @@ impl ChildManager for ProcessManager {
     fn kill(&self, pid: Pid) -> Result<Pid, Errno> {
         log::trace!(target: "WorkerCleaner.kill", "kill {pid}");
         return kill(pid, Signal::SIGINT).map(|_| pid);
+    }
+
+    fn register_signal(&self) -> Result<(), Errno> {
+        RUNNING.store(true, Ordering::Relaxed);
+        let mut sigset = SigSet::empty();
+        sigset.add(Signal::SIGINT);
+        unsafe {
+            sigaction(
+                Signal::SIGINT,
+                &SigAction::new(
+                    SigHandler::Handler(sigint_handler),
+                    SaFlags::SA_ONSTACK,
+                    sigset,
+                ),
+            )
+        }
+        .map(|_| ())
+    }
+
+    fn is_running(&self) -> bool {
+        RUNNING.load(Ordering::Relaxed)
     }
 }

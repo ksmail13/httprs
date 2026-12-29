@@ -52,7 +52,7 @@ impl Display for AcceptError {
     }
 }
 
-pub(super) enum Accepted {
+pub(crate) enum Accepted {
     Connected(TcpStream, SocketAddr),
     Ready(TcpStream, SocketAddr, AcceptorData, CompleteChannel),
     Completed(TcpStream, ConnectionLifetime),
@@ -60,12 +60,18 @@ pub(super) enum Accepted {
     Timeout,
 }
 
-pub(super) struct CompleteChannel {
-    sender: Sender<(TcpStream, ConnectionLifetime)>,
+enum CompleteNotifier {
     #[cfg(any(target_os = "linux"))]
-    event_fd: Arc<EventFd>,
+    EventFd(Arc<EventFd>),
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    kqueue: Arc<Kqueue>,
+    Kqueue(Arc<Kqueue>),
+    #[cfg(test)]
+    Noop,
+}
+
+pub(crate) struct CompleteChannel {
+    sender: Sender<(TcpStream, ConnectionLifetime)>,
+    notifier: CompleteNotifier,
 }
 
 impl CompleteChannel {
@@ -74,7 +80,10 @@ impl CompleteChannel {
         sender: Sender<(TcpStream, ConnectionLifetime)>,
         event_fd: Arc<EventFd>,
     ) -> Self {
-        Self { sender, event_fd }
+        Self {
+            sender,
+            notifier: CompleteNotifier::EventFd(event_fd),
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -82,24 +91,41 @@ impl CompleteChannel {
         sender: Sender<(TcpStream, ConnectionLifetime)>,
         kqueue: Arc<Kqueue>,
     ) -> Self {
-        Self { sender, kqueue }
+        Self {
+            sender,
+            notifier: CompleteNotifier::Kqueue(kqueue),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock(sender: Sender<(TcpStream, ConnectionLifetime)>) -> Self {
+        Self {
+            sender,
+            notifier: CompleteNotifier::Noop,
+        }
     }
 
     pub(crate) fn complete(&self, stream: TcpStream, lifetime: ConnectionLifetime) {
         let _ = self.sender.send((stream, lifetime));
-        #[cfg(any(target_os = "linux"))]
-        let _ = self.event_fd.write(1);
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        {
-            let trigger = [KEvent::new(
-                0,
-                EventFilter::EVFILT_USER,
-                EvFlags::empty(),
-                FilterFlag::NOTE_TRIGGER,
-                0,
-                0,
-            )];
-            let _ = self.kqueue.kevent(&trigger, &mut [], None);
+        match &self.notifier {
+            #[cfg(any(target_os = "linux"))]
+            CompleteNotifier::EventFd(event_fd) => {
+                let _ = event_fd.write(1);
+            }
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+            CompleteNotifier::Kqueue(kqueue) => {
+                let trigger = [KEvent::new(
+                    0,
+                    EventFilter::EVFILT_USER,
+                    EvFlags::empty(),
+                    FilterFlag::NOTE_TRIGGER,
+                    0,
+                    0,
+                )];
+                let _ = kqueue.kevent(&trigger, &mut [], None);
+            }
+            #[cfg(test)]
+            CompleteNotifier::Noop => {}
         }
     }
 }
@@ -107,7 +133,7 @@ impl CompleteChannel {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub type AcceptorData = intptr_t;
 
-pub(super) trait Acceptor {
+pub(crate) trait Acceptor {
     fn accept(&mut self, timeout_ms: u16) -> Result<Vec<Accepted>, AcceptError>;
     fn register(
         &mut self,
@@ -422,6 +448,142 @@ impl<'a> KqueueAcceptor<'a> {
             sender,
             receiver,
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mock {
+    use std::{
+        collections::VecDeque,
+        net::{SocketAddr, TcpStream},
+        os::fd::{FromRawFd, IntoRawFd, RawFd},
+        sync::mpsc::{Receiver, Sender, channel},
+    };
+
+    use nix::{errno::Errno, sys::signal::Signal};
+
+    use crate::server::{
+        acceptor::{AcceptError, Accepted, Acceptor, AcceptorData, CompleteChannel},
+        tcp::ConnectionLifetime,
+    };
+
+    enum MockEvent {
+        Connected(TcpStream, SocketAddr),
+        Ready,
+        Timeout,
+        Signal(Signal),
+    }
+
+    pub(crate) struct MockAcceptorHandle {
+        cmd_tx: Sender<MockEvent>,
+        register_rx: Receiver<Option<AcceptorData>>,
+    }
+
+    impl MockAcceptorHandle {
+        pub(crate) fn connect(&self, stream: TcpStream, peer_addr: SocketAddr) {
+            self.cmd_tx
+                .send(MockEvent::Connected(stream, peer_addr))
+                .unwrap();
+        }
+
+        pub(crate) fn ready(&self) {
+            self.cmd_tx.send(MockEvent::Ready).unwrap();
+        }
+
+        pub(crate) fn timeout(&self) {
+            self.cmd_tx.send(MockEvent::Timeout).unwrap();
+        }
+
+        pub(crate) fn signal(&self, sig: Signal) {
+            self.cmd_tx.send(MockEvent::Signal(sig)).unwrap();
+        }
+
+        pub(crate) fn wait_registered(&self) -> Option<AcceptorData> {
+            self.register_rx.recv().unwrap()
+        }
+    }
+
+    pub(crate) struct MockAcceptor {
+        cmd_rx: Receiver<MockEvent>,
+        register_tx: Sender<Option<AcceptorData>>,
+        registered: VecDeque<(RawFd, Option<AcceptorData>)>,
+        complete_tx: Sender<(TcpStream, ConnectionLifetime)>,
+        complete_rx: Receiver<(TcpStream, ConnectionLifetime)>,
+    }
+
+    impl MockAcceptor {
+        pub(crate) fn new() -> (Self, MockAcceptorHandle) {
+            let (cmd_tx, cmd_rx) = channel();
+            let (register_tx, register_rx) = channel();
+            let (complete_tx, complete_rx) = channel();
+
+            (
+                Self {
+                    cmd_rx,
+                    register_tx,
+                    registered: VecDeque::new(),
+                    complete_tx,
+                    complete_rx,
+                },
+                MockAcceptorHandle {
+                    cmd_tx,
+                    register_rx,
+                },
+            )
+        }
+    }
+
+    impl Acceptor for MockAcceptor {
+        fn accept(&mut self, _timeout_ms: u16) -> Result<Vec<Accepted>, AcceptError> {
+            let mut completed = Vec::new();
+            while let Ok((stream, lifetime)) = self.complete_rx.try_recv() {
+                completed.push(Accepted::Completed(stream, lifetime));
+            }
+            if !completed.is_empty() {
+                return Ok(completed);
+            }
+
+            let event = match self.cmd_rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => return Ok(vec![Accepted::Signal(Signal::SIGINT)]),
+            };
+
+            match event {
+                MockEvent::Connected(stream, addr) => Ok(vec![Accepted::Connected(stream, addr)]),
+                MockEvent::Ready => {
+                    let (fd, data) = self
+                        .registered
+                        .pop_front()
+                        .expect("MockAcceptor::ready called with no registered stream");
+                    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+                    let peer_addr = stream.peer_addr().map_err(|e| {
+                        AcceptError::AcceptError(Errno::from_raw(
+                            e.raw_os_error().unwrap_or_default(),
+                        ))
+                    })?;
+                    let channel = CompleteChannel::new_mock(self.complete_tx.clone());
+                    Ok(vec![Accepted::Ready(
+                        stream,
+                        peer_addr,
+                        data.unwrap_or(0),
+                        channel,
+                    )])
+                }
+                MockEvent::Timeout => Ok(vec![Accepted::Timeout]),
+                MockEvent::Signal(sig) => Ok(vec![Accepted::Signal(sig)]),
+            }
+        }
+
+        fn register(
+            &mut self,
+            tcp_stream: TcpStream,
+            data: Option<AcceptorData>,
+        ) -> Result<(), (TcpStream, Errno)> {
+            let raw_fd = tcp_stream.into_raw_fd();
+            self.registered.push_back((raw_fd, data));
+            let _ = self.register_tx.send(data);
+            Ok(())
+        }
     }
 }
 
