@@ -1,17 +1,6 @@
-use nix::{
-    Error,
-    errno::Errno,
-    sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction},
-    unistd::Pid,
-};
+use nix::{Error, errno::Errno, unistd::Pid};
 
 use crate::worker::{WorkerGroup, error::WaitError, helper::ChildManager};
-
-static mut RUNNING: bool = true;
-
-extern "C" fn sigint_handler(_: i32) {
-    unsafe { RUNNING = false };
-}
 
 pub struct WorkerManager<'a, T: ChildManager> {
     groups: Vec<WorkerGroup<'a>>,
@@ -65,24 +54,11 @@ impl<'a, T: ChildManager> WorkerManager<'a, T> {
     }
 
     pub fn run(&self, vec: &mut Vec<(&WorkerGroup<'a>, Vec<Pid>)>) {
-        let sigaction = unsafe {
-            let mut sigset = SigSet::empty();
-            sigset.add(Signal::SIGINT);
-            sigaction(
-                Signal::SIGINT,
-                &SigAction::new(
-                    SigHandler::Handler(sigint_handler),
-                    SaFlags::SA_ONSTACK,
-                    sigset,
-                ),
-            )
-        };
-
-        if let Err(e) = sigaction {
+        if let Err(e) = self.manager.register_signal() {
             log::error!(target: "WorkerManager.run", "sigaction failed: {e}");
         }
 
-        while unsafe { RUNNING } {
+        while self.manager.is_running() {
             match self.manager.wait() {
                 Ok(pid) => {
                     for (g, pids) in &mut *vec {
@@ -146,80 +122,117 @@ impl<'a, T: ChildManager> WorkerManager<'a, T> {
 
 #[cfg(test)]
 mod test {
-    use nix::{
-        libc::{ITIMER_REAL, itimerval, setitimer, timeval},
-        sys::signal::{Signal, kill},
-        unistd::getpid,
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
     };
 
-    use crate::worker::{Worker, helper::ProcessManager};
+    use crate::worker::Worker;
 
     use super::*;
 
-    extern "C" fn sigalrm_handler(_: i32) {
-        let _ = kill(getpid(), Signal::SIGINT);
-    }
+    struct DummyWorker;
 
-    struct SleepWorker {}
-
-    impl Worker for SleepWorker {
+    impl Worker for DummyWorker {
         type Context = ();
 
-        fn run(&self, _: &mut Self::Context) {
-            let i: u32 = (0..10000).sum();
-            println!("{}", i);
-        }
+        fn init(&self) -> Self::Context {}
 
-        fn init(&self) -> Self::Context {
-            ()
-        }
+        fn run(&self, _: &mut Self::Context) {}
 
         fn cleanup(&self, _: &mut Self::Context) {}
     }
 
+    struct MockChildManager {
+        next_pid: Cell<i32>,
+        make_child_results: RefCell<VecDeque<Result<Pid, Errno>>>,
+        wait_events: RefCell<VecDeque<(Result<Pid, WaitError>, bool)>>,
+        running: Cell<bool>,
+        signal_registered: Cell<bool>,
+        killed: RefCell<Vec<Pid>>,
+        wait_count: Cell<usize>,
+    }
+
+    impl MockChildManager {
+        fn new(
+            start_pid: i32,
+            make_child_results: Vec<Result<Pid, Errno>>,
+            wait_events: Vec<(Result<Pid, WaitError>, bool)>,
+        ) -> Self {
+            Self {
+                next_pid: Cell::new(start_pid),
+                make_child_results: RefCell::new(make_child_results.into()),
+                wait_events: RefCell::new(wait_events.into()),
+                running: Cell::new(true),
+                signal_registered: Cell::new(false),
+                killed: RefCell::new(Vec::new()),
+                wait_count: Cell::new(0),
+            }
+        }
+    }
+
+    impl ChildManager for MockChildManager {
+        fn make_child(&self, _: &WorkerGroup) -> Result<Pid, Errno> {
+            if let Some(scripted) = self.make_child_results.borrow_mut().pop_front() {
+                return scripted;
+            }
+            let pid = self.next_pid.get();
+            self.next_pid.set(pid + 1);
+            Ok(Pid::from_raw(pid))
+        }
+
+        fn wait(&self) -> Result<Pid, WaitError> {
+            if let Some((event, stop_running_after)) = self.wait_events.borrow_mut().pop_front() {
+                if stop_running_after {
+                    self.running.set(false);
+                }
+                return event;
+            }
+            self.wait_count.set(self.wait_count.get() + 1);
+            Ok(Pid::from_raw(0))
+        }
+
+        fn kill(&self, pid: Pid) -> Result<Pid, Errno> {
+            self.killed.borrow_mut().push(pid);
+            Ok(pid)
+        }
+
+        fn register_signal(&self) -> Result<(), Errno> {
+            self.signal_registered.set(true);
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.get()
+        }
+    }
+
     #[test]
     fn test_manager() {
-        colog::basic_builder()
-            .format_file(true)
-            .format_line_number(true)
-            .format_target(true)
-            .format_timestamp_millis()
-            .filter_level(log::LevelFilter::Trace)
-            .init();
-        let group = WorkerGroup::new(1, &SleepWorker {});
-        let manager = WorkerManager::new(vec![group], ProcessManager {});
-        let mut group_vec = manager.start();
-        let pid = getpid();
-        log::debug!(target: "test_manager", "start {pid}");
-
-        let mut sigset = SigSet::empty();
-        sigset.add(Signal::SIGALRM);
-        let sig_action = SigAction::new(
-            SigHandler::Handler(sigalrm_handler),
-            SaFlags::SA_ONSTACK,
-            sigset,
+        let worker = DummyWorker;
+        let group = WorkerGroup::new(2, &worker);
+        let mock = MockChildManager::new(
+            100,
+            vec![Err(Errno::EAGAIN)],
+            vec![
+                (Ok(Pid::from_raw(100)), false),
+                (Err(WaitError::ErrorExit(Pid::from_raw(101), 1)), false),
+                (Err(WaitError::WaitFailed(Errno::EINTR)), true),
+            ],
         );
-        if let Err(err) = unsafe { sigaction(Signal::SIGALRM, &sig_action) } {
-            log::error!(target: "test_manager", "sigaction failed {err}");
-        }
 
-        let timer = itimerval {
-            it_interval: timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            },
-            it_value: timeval {
-                tv_sec: 0,
-                tv_usec: 500_000,
-            },
-        };
-        if unsafe { setitimer(ITIMER_REAL, &timer, std::ptr::null_mut()) } != 0 {
-            log::error!(
-                target: "test_manager",
-                "set timer failed {}",
-                Errno::last()
-            );
-        }
+        let manager = WorkerManager::new(vec![group], mock);
+        let mut group_vec = manager.start();
+        assert_eq!(group_vec[0].1, vec![Pid::from_raw(100), Pid::from_raw(101)]);
+
         manager.run(&mut group_vec);
+
+        assert!(manager.manager.signal_registered.get());
+        assert_eq!(group_vec[0].1, vec![Pid::from_raw(102), Pid::from_raw(103)]);
+        assert_eq!(
+            *manager.manager.killed.borrow(),
+            vec![Pid::from_raw(102), Pid::from_raw(103)]
+        );
+        assert_eq!(manager.manager.wait_count.get(), 2);
     }
 }

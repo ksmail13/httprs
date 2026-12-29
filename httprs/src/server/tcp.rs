@@ -55,6 +55,58 @@ impl Worker for TcpWorker<'_> {
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let mut acceptor = KqueueAcceptor::new(&context.listener, &context.sigset).unwrap();
 
+        self.run_with_acceptor(&mut acceptor);
+    }
+
+    fn init(&self) -> Self::Context {
+        let pid = nix::unistd::getpid();
+        let process = &self.tcp_process.name();
+        log::trace!(target: "TcpWorker.init", "TcpWorker start[{pid}:{process}]");
+        log::debug!(target: "TcpWorker.new", "TcpWorker start host: {}", &self.host);
+
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        socket
+            .set_nonblocking(true)
+            .and_then(|_| socket.set_reuse_address(true))
+            .and_then(|_| socket.set_reuse_port(true))
+            .and_then(|_| {
+                self.host
+                    .parse::<SocketAddr>()
+                    .map_err(|e| std::io::Error::new(ErrorKind::AddrNotAvailable, e))
+            })
+            .and_then(|addr| socket.bind(&addr.into()))
+            .and_then(|_| socket.listen(128))
+            .unwrap();
+        let listener = socket.into();
+
+        let sigset = register_signal();
+
+        return Self::Context { listener, sigset };
+    }
+
+    fn cleanup(&self, _: &mut Self::Context) {
+        let pid = nix::unistd::getpid();
+        let process = &self.tcp_process.name();
+        log::trace!(target: "TcpWorker.cleanup", "TcpWorker stop[{pid}:{process}]");
+    }
+}
+
+impl<'a> TcpWorker<'a> {
+    pub fn new(
+        timeout: Duration,
+        host: String,
+        tcp_process: &'a (dyn Process + 'a),
+        keep_alive: ConnectionLifetime,
+    ) -> Self {
+        return Self {
+            timeout,
+            tcp_process,
+            host,
+            default_lifetime: keep_alive,
+        };
+    }
+
+    pub(crate) fn run_with_acceptor<A: Acceptor>(&self, acceptor: &mut A) {
         let mut cm = match self.default_lifetime {
             ConnectionLifetime::Time(d, _) => ConnectionManager::new(d),
             ConnectionLifetime::Onetime => ConnectionManager::new(Duration::from_secs(1)),
@@ -135,54 +187,6 @@ impl Worker for TcpWorker<'_> {
             }
         }
     }
-
-    fn init(&self) -> Self::Context {
-        let pid = nix::unistd::getpid();
-        let process = &self.tcp_process.name();
-        log::trace!(target: "TcpWorker.init", "TcpWorker start[{pid}:{process}]");
-        log::debug!(target: "TcpWorker.new", "TcpWorker start host: {}", &self.host);
-
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-        socket
-            .set_nonblocking(true)
-            .and_then(|_| socket.set_reuse_address(true))
-            .and_then(|_| socket.set_reuse_port(true))
-            .and_then(|_| {
-                self.host
-                    .parse::<SocketAddr>()
-                    .map_err(|e| std::io::Error::new(ErrorKind::AddrNotAvailable, e))
-            })
-            .and_then(|addr| socket.bind(&addr.into()))
-            .and_then(|_| socket.listen(128))
-            .unwrap();
-        let listener = socket.into();
-
-        let sigset = register_signal();
-
-        return Self::Context { listener, sigset };
-    }
-
-    fn cleanup(&self, _: &mut Self::Context) {
-        let pid = nix::unistd::getpid();
-        let process = &self.tcp_process.name();
-        log::trace!(target: "TcpWorker.cleanup", "TcpWorker stop[{pid}:{process}]");
-    }
-}
-
-impl<'a> TcpWorker<'a> {
-    pub fn new(
-        timeout: Duration,
-        host: String,
-        tcp_process: &'a (dyn Process + 'a),
-        keep_alive: ConnectionLifetime,
-    ) -> Self {
-        return Self {
-            timeout,
-            tcp_process,
-            host,
-            default_lifetime: keep_alive,
-        };
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,20 +227,20 @@ mod test {
     use std::{
         io::{self, ErrorKind, Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
-        sync::{Mutex, mpsc},
+        sync::Mutex,
         thread,
         time::{Duration, Instant},
     };
 
-    use nix::sys::signal::{SigSet, Signal};
+    use nix::sys::signal::Signal;
 
-    use crate::{
-        server::{
-            Error,
-            acceptor::AcceptorData,
-            tcp::{ConnectionLifetime, Process, ProcessResult, TcpWorker, TcpWorkerContext},
+    use crate::server::{
+        Error,
+        acceptor::{
+            AcceptorData,
+            mock::{MockAcceptor, MockAcceptorHandle},
         },
-        worker::Worker,
+        tcp::{ConnectionLifetime, Process, ProcessResult, TcpWorker},
     };
 
     #[test]
@@ -443,57 +447,43 @@ mod test {
         }
     }
 
-    fn run_with_worker<F>(
+    fn create_tcp_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, client_addr) = listener.accept().unwrap();
+
+        let timeout = Some(Duration::from_secs(2));
+        client.set_read_timeout(timeout).unwrap();
+        client.set_write_timeout(timeout).unwrap();
+
+        (client, server, client_addr)
+    }
+
+    fn run_with_mock_worker<F>(
         process: &LineProcess,
         timeout: Duration,
         default_lifetime: ConnectionLifetime,
         client_fn: F,
     ) where
-        F: FnOnce(SocketAddr),
+        F: FnOnce(&MockAcceptorHandle),
     {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let (tx, rx) = mpsc::channel();
+        let (mut acceptor, handle) = MockAcceptor::new();
 
         thread::scope(|s| {
-            let handle = s.spawn(move || {
-                let mut sigset = SigSet::empty();
-                sigset.add(Signal::SIGURG);
-                sigset.thread_block().unwrap();
-
-                let tid = unsafe { nix::libc::pthread_self() };
-                tx.send(tid).unwrap();
-
-                let worker = TcpWorker::new(timeout, addr.to_string(), process, default_lifetime);
-                let mut context = TcpWorkerContext { listener, sigset };
-                worker.run(&mut context);
-                worker.cleanup(&mut context);
+            let worker_thread = s.spawn(move || {
+                let worker = TcpWorker::new(
+                    timeout,
+                    "127.0.0.1:0".to_string(),
+                    process,
+                    default_lifetime,
+                );
+                worker.run_with_acceptor(&mut acceptor);
             });
 
-            let worker_tid = rx.recv().unwrap();
-            struct WorkerSignalGuard {
-                #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-                worker_tid: nix::libc::pthread_t,
-            }
-            impl Drop for WorkerSignalGuard {
-                fn drop(&mut self) {
-                    #[cfg(any(target_os = "linux"))]
-                    unsafe {
-                        nix::libc::pthread_kill(self.worker_tid, nix::libc::SIGURG);
-                    }
-                    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                    {
-                        let _ = nix::sys::signal::kill(nix::unistd::getpid(), Signal::SIGURG);
-                    }
-                }
-            }
-            let signal_guard = WorkerSignalGuard { worker_tid };
-            client_fn(addr);
-            drop(signal_guard);
-
-            handle.join().unwrap();
+            client_fn(&handle);
+            handle.signal(Signal::SIGINT);
+            worker_thread.join().unwrap();
         });
     }
 
@@ -501,16 +491,17 @@ mod test {
     fn test_worker_onetime_closes_after_single_request() {
         let process = LineProcess::new(ConnectionLifetime::Onetime);
 
-        run_with_worker(
+        run_with_mock_worker(
             &process,
             Duration::from_secs(2),
             ConnectionLifetime::Onetime,
-            |addr| {
-                let mut client1 = TcpStream::connect(addr).unwrap();
-                client1
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+            |handle| {
+                let (mut client1, server1, client_addr1) = create_tcp_pair();
+                handle.connect(server1, client_addr1);
+                assert_eq!(handle.wait_registered(), None);
+
                 client1.write_all(b"hello\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client1).unwrap(), "ACK:hello\n");
 
                 let start = Instant::now();
@@ -522,11 +513,12 @@ mod test {
                     "connection should close immediately without waiting for timeout"
                 );
 
-                let mut client2 = TcpStream::connect(addr).unwrap();
-                client2
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                let (mut client2, server2, client_addr2) = create_tcp_pair();
+                handle.connect(server2, client_addr2);
+                assert_eq!(handle.wait_registered(), None);
+
                 client2.write_all(b"world\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client2).unwrap(), "ACK:world\n");
                 assert_eq!(client2.read(&mut eof_buf).unwrap(), 0);
             },
@@ -542,27 +534,33 @@ mod test {
         let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5), None));
         let mut expected_client_addr = None;
 
-        run_with_worker(
+        run_with_mock_worker(
             &process,
             Duration::from_secs(2),
             ConnectionLifetime::Time(Duration::from_secs(5), None),
-            |addr| {
-                let mut client = TcpStream::connect(addr).unwrap();
-                client
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                expected_client_addr = Some(client.local_addr().unwrap());
+            |handle| {
+                let (mut client, server, client_addr) = create_tcp_pair();
+                expected_client_addr = Some(client_addr);
+                handle.connect(server, client_addr);
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"req1\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:req1\n");
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"req2\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:req2\n");
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"req3\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:req3\n");
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"CLOSE\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client).unwrap(), "BYE\n");
 
                 let mut eof_buf = [0u8; 1];
@@ -582,22 +580,28 @@ mod test {
         let process = LineProcess::new(ConnectionLifetime::Time(lifetime, None));
         let mut expected_client_addr = None;
 
-        run_with_worker(
+        run_with_mock_worker(
             &process,
             Duration::from_secs(2),
             ConnectionLifetime::Time(lifetime, None),
-            |addr| {
-                let mut client = TcpStream::connect(addr).unwrap();
-                client
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                expected_client_addr = Some(client.local_addr().unwrap());
+            |handle| {
+                let (mut client, server, client_addr) = create_tcp_pair();
+                expected_client_addr = Some(client_addr);
+                handle.connect(server, client_addr);
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"ping1\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:ping1\n");
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"ping2\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:ping2\n");
+                assert_eq!(handle.wait_registered(), None);
+
+                thread::sleep(lifetime + Duration::from_millis(30));
+                handle.timeout();
 
                 let mut eof_buf = [0u8; 1];
                 assert_eq!(
@@ -618,20 +622,22 @@ mod test {
     fn test_worker_closes_reused_connection_on_process_error() {
         let process = LineProcess::new(ConnectionLifetime::Time(Duration::from_secs(5), None));
 
-        run_with_worker(
+        run_with_mock_worker(
             &process,
             Duration::from_secs(2),
             ConnectionLifetime::Time(Duration::from_secs(5), None),
-            |addr| {
-                let mut client = TcpStream::connect(addr).unwrap();
-                client
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+            |handle| {
+                let (mut client, server, client_addr) = create_tcp_pair();
+                handle.connect(server, client_addr);
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"ok\n").unwrap();
+                handle.ready();
                 assert_eq!(read_line_raw(&mut client).unwrap(), "ACK:ok\n");
+                assert_eq!(handle.wait_registered(), None);
 
                 client.write_all(b"ERROR_CLOSE\n").unwrap();
+                handle.ready();
                 let mut eof_buf = [0u8; 1];
                 assert_eq!(
                     client.read(&mut eof_buf).unwrap(),
